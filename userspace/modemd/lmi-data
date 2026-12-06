@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""lmi-data - talk to lmi-modemd.
+
+    lmi-data [status|on|off|toggle|reconnect]
+"""
+import json
+import socket
+import sys
+import time
+
+SOCK = "/run/lmi-modem/control.sock"
+
+
+def query(cmd):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(5)
+    s.connect(SOCK)
+    s.sendall((cmd + "\n").encode())
+    data = b""
+    while True:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    return json.loads(data.decode())
+
+
+def fmt(st):
+    if not st.get("ip"):
+        return "state=%s enabled=%s" % (st["state"], st["enabled"])
+    return ("state=%(state)s enabled=%(enabled)s ip=%(ip)s/%(prefix)s gw=%(gw)s "
+            "uptime=%(uptime)ss calls=%(calls)s" % st)
+
+
+def main():
+    cmd = (sys.argv[1] if len(sys.argv) > 1 else "status").lower()
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    if cmd not in ("status", "on", "off", "toggle", "reconnect"):
+        print("unknown command: %s" % cmd, file=sys.stderr)
+        return 2
+    try:
+        st = query(cmd)
+    except OSError as e:
+        print("lmi-modemd is not running (%s)" % e, file=sys.stderr)
+        return 1
+    except ValueError as e:
+        print("bad reply (%s)" % e, file=sys.stderr)
+        return 1
+
+    if cmd == "status":
+        print(fmt(st) + ((" error=" + st["error"]) if st.get("error") else ""))
+        return 0
+
+    # Follow the state machine so the CLI reports where it actually landed.
+    want = "off" if cmd == "off" else "up"
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        if st["state"] == want or st["state"] == "error":
+            break
+        if cmd in ("on", "toggle") and not st["enabled"] and st["state"] == "off":
+            break
+        time.sleep(0.5)
+        try:
+            st = query("status")
+        except OSError:
+            break
+    print(fmt(st) + ((" error=" + st["error"]) if st.get("error") else ""))
+    return 0 if st["state"] == want else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

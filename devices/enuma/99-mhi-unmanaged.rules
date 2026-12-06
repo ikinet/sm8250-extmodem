@@ -1,0 +1,10 @@
+# mhi_net presents IP_HW0/IP_SW0 as ARPHRD_ETHER so that NetworkManager
+# recognises the link type (upstream uses ARPHRD_RAWIP, which NM calls
+# "unmanaged" and then nothing can configure it).  The downside is that NM
+# then tries to DHCP the interface, which fights wds-up: the PDP address is
+# assigned by the carrier through QMI and the /30 only has room for the host
+# and the gateway, so NM's own lease adds a second IPv4 address on top.
+#
+# wds-up owns the addressing, routes and DNS for these two links.
+SUBSYSTEM=="net", KERNEL=="mhi_hwip0", ENV{NM_UNMANAGED}="1"
+SUBSYSTEM=="net", KERNEL=="mhi_swip0", ENV{NM_UNMANAGED}="1"

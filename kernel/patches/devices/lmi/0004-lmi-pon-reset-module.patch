@@ -1,0 +1,166 @@
+diff --git a/lmi/pon-reset/Makefile b/lmi/pon-reset/Makefile
+new file mode 100644
+index 000000000000..21886b0f02e3
+--- /dev/null
++++ b/lmi/pon-reset/Makefile
+@@ -0,0 +1 @@
++obj-m += lmi-pon-reset.o
+diff --git a/lmi/pon-reset/lmi-pon-reset.c b/lmi/pon-reset/lmi-pon-reset.c
+new file mode 100644
+index 000000000000..db2abb22a4c8
+--- /dev/null
++++ b/lmi/pon-reset/lmi-pon-reset.c
+@@ -0,0 +1,153 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * lmi-pon-reset - SPMI PON warm reset of the SDX55M's own PMIC (pmxprairie).
++ *
++ * Downstream does this on every modem power-on:
++ *
++ *   sdx55m_toggle_soft_reset()            drivers/esoc/esoc-mdm-4x.c
++ *     -> qpnp_pon_modem_pwr_off(WARM_RESET)   drivers/input/misc/qpnp-power-on.c
++ *        -> PON SW_RST_S2_CTL2 = 0
++ *        -> udelay(500)
++ *        -> PON SW_RST_S2_CTL  = type
++ *        -> PON SW_RST_S2_CTL2 = RESET_EN
++ *        -> udelay(500)
++ *        -> PON SW_RST_GO      = 0xa5
++ *
++ * That is a real power cycle of the modem's own PMIC output, i.e. the modem is
++ * never booted from a warm state on Android. Our bring-up only ever pulses the
++ * AP2MDM_STATUS reset line, so the modem has been alive since the phone was
++ * powered on and has gone through hundreds of warm resets.
++ *
++ * The modem PMIC (pmxprairie) sits on the *AP's* SPMI bus at USID 8, so the
++ * same sequence can be issued from mainline through the regmap that
++ * qcom-spmi-pmic already created for that device.
++ *
++ * Parameters:
++ *   action=0   warm reset the modem (default)
++ *   action=1   dump the PON register block only, change nothing
++ *   node_path= OF path of the modem PMIC
++ *   pon_base=  PON peripheral base inside that USID (0x800)
++ */
++
++#include <linux/delay.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/regmap.h>
++#include <linux/spmi.h>
++
++#define PON_SW_RST_S2_CTL	0x62
++#define PON_SW_RST_S2_CTL2	0x63
++#define PON_SW_RST_GO		0x64
++
++#define PON_RESET_EN		0x80
++#define PON_SW_RST_GO_VAL	0xa5
++#define PON_WARM_RESET		0x01
++
++static char *node_path = "/soc@0/spmi@c440000/pmic@8";
++module_param(node_path, charp, 0444);
++MODULE_PARM_DESC(node_path, "OF path of the modem PMIC");
++
++static int pon_base = 0x800;
++module_param(pon_base, int, 0444);
++MODULE_PARM_DESC(pon_base, "PON peripheral base address inside the USID");
++
++static int action;
++module_param(action, int, 0444);
++MODULE_PARM_DESC(action, "0 = warm reset the modem (default), 1 = dump PON registers only");
++
++static struct regmap *pon_map;
++
++static int pon_dump(void)
++{
++	unsigned int val;
++	int i, ret;
++
++	pr_info("lmi-pon-reset: PON block at 0x%x\n", pon_base);
++	for (i = 0; i < 16; i++) {
++		ret = regmap_read(pon_map, pon_base + i, &val);
++		if (ret)
++			pr_info("lmi-pon-reset:   %04x: read failed %d\n",
++				pon_base + i, ret);
++		else
++			pr_info("lmi-pon-reset:   %04x: %02x\n", pon_base + i, val);
++	}
++
++	return 0;
++}
++
++static int pon_warm_reset(void)
++{
++	int ret;
++
++	ret = regmap_write(pon_map, pon_base + PON_SW_RST_S2_CTL2, 0);
++	if (ret)
++		return ret;
++
++	udelay(500);
++
++	ret = regmap_write(pon_map, pon_base + PON_SW_RST_S2_CTL, PON_WARM_RESET);
++	if (ret)
++		return ret;
++
++	ret = regmap_write(pon_map, pon_base + PON_SW_RST_S2_CTL2, PON_RESET_EN);
++	if (ret)
++		return ret;
++
++	udelay(500);
++
++	pr_info("lmi-pon-reset: firing SW_RST_GO\n");
++	ret = regmap_write(pon_map, pon_base + PON_SW_RST_GO, PON_SW_RST_GO_VAL);
++	if (ret)
++		return ret;
++
++	return 0;
++}
++
++static int __init lmi_pon_reset_init(void)
++{
++	struct spmi_device *sdev;
++	struct device_node *np;
++	int ret;
++
++	np = of_find_node_by_path(node_path);
++	if (!np) {
++		pr_err("lmi-pon-reset: no node at %s\n", node_path);
++		return -ENODEV;
++	}
++
++	sdev = spmi_find_device_by_of_node(np);
++	of_node_put(np);
++	if (!sdev) {
++		pr_err("lmi-pon-reset: no spmi device for %s\n", node_path);
++		return -ENODEV;
++	}
++
++	pon_map = dev_get_regmap(&sdev->dev, NULL);
++	put_device(&sdev->dev);
++	if (!pon_map) {
++		pr_err("lmi-pon-reset: no regmap on %s\n", node_path);
++		return -ENODEV;
++	}
++
++	if (action == 1)
++		return pon_dump();
++
++	ret = pon_warm_reset();
++	if (ret)
++		pr_err("lmi-pon-reset: reset failed: %d\n", ret);
++	else
++		pr_info("lmi-pon-reset: modem PMIC warm reset issued\n");
++
++	return ret;
++}
++
++static void __exit lmi_pon_reset_exit(void)
++{
++}
++
++module_init(lmi_pon_reset_init);
++module_exit(lmi_pon_reset_exit);
++
++MODULE_DESCRIPTION("SPMI PON warm reset of the lmi SDX55M modem PMIC");
++MODULE_LICENSE("GPL v2");

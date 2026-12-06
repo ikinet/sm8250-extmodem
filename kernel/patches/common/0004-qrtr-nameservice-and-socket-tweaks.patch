@@ -1,0 +1,257 @@
+diff --git a/net/qrtr/af_qrtr.c b/net/qrtr/af_qrtr.c
+index e7b364742..2217b0350 100644
+--- a/net/qrtr/af_qrtr.c
++++ b/net/qrtr/af_qrtr.c
+@@ -430,15 +430,30 @@ static struct qrtr_node *qrtr_node_lookup(unsigned int nid)
+ static void qrtr_node_assign(struct qrtr_node *node, unsigned int nid)
+ {
+ 	unsigned long flags;
++	bool assigned = false;
+ 
+ 	if (nid == QRTR_EP_NID_AUTO)
+ 		return;
+ 
+ 	spin_lock_irqsave(&qrtr_nodes_lock, flags);
+ 	radix_tree_insert(&qrtr_nodes, nid, node);
+-	if (node->nid == QRTR_EP_NID_AUTO)
++	if (node->nid == QRTR_EP_NID_AUTO) {
+ 		WRITE_ONCE(node->nid, nid);
++		assigned = true;
++	}
+ 	spin_unlock_irqrestore(&qrtr_nodes_lock, flags);
++
++	/*
++	 * The HELLO scheduled at registration went out before the remote had
++	 * identified itself, so it was addressed to QRTR_EP_NID_AUTO and never
++	 * arrived - yet it counted as sent. Redo the handshake now that the
++	 * node id is known, otherwise the peer never learns our node id and
++	 * reports "could not resolve remote host".
++	 */
++	if (assigned) {
++		node->hello_sent = false;
++		schedule_delayed_work(&node->say_hello, 0);
++	}
+ }
+ 
+ /**
+@@ -599,9 +614,17 @@ static void qrtr_hello_work(struct work_struct *work)
+ 	struct qrtr_node *node;
+ 	struct qrtr_sock *ctrl;
+ 	struct sk_buff *skb;
++	int ret;
+ 
+ 	node = container_of(to_delayed_work(work), struct qrtr_node, say_hello);
+ 
++	/* Nothing to address the HELLO to yet; qrtr_node_assign() re-arms us
++	 * as soon as the remote tells us who it is. */
++	if (node->nid == QRTR_EP_NID_AUTO) {
++		schedule_delayed_work(&node->say_hello, msecs_to_jiffies(100));
++		return;
++	}
++
+ 	/* NS must be bound before we can send; retry with backoff if not ready */
+ 	ctrl = qrtr_port_lookup(QRTR_PORT_CTRL);
+ 	if (!ctrl) {
+@@ -619,8 +642,22 @@ static void qrtr_hello_work(struct work_struct *work)
+ 	pkt->cmd = cpu_to_le32(QRTR_TYPE_HELLO);
+ 	from.sq_node = qrtr_local_nid;
+ 	to.sq_node = node->nid;
+-	qrtr_node_enqueue(node, skb, QRTR_TYPE_HELLO, &from, &to);
++	ret = qrtr_node_enqueue(node, skb, QRTR_TYPE_HELLO, &from, &to);
+ 	qrtr_port_put(ctrl);
++
++	/*
++	 * Until this HELLO gets out, qrtr_node_enqueue() rejects every other
++	 * packet to that node with -EAGAIN, so a single failed attempt (the
++	 * MHI channel not being ready yet, say) would wedge the link forever.
++	 * enqueue() only re-arms on -EAGAIN, so retry on any error here.
++	 */
++	if (ret < 0) {
++		pr_info("qrtr: hello to node %u failed: %d, retrying\n",
++			node->nid, ret);
++		schedule_delayed_work(&node->say_hello, msecs_to_jiffies(100));
++	} else {
++		pr_info("qrtr: hello sent to node %u\n", node->nid);
++	}
+ }
+ 
+ /* Trigger the HELLO handshake after the remote has been reset, eg on resume */
+@@ -923,6 +960,13 @@ static int qrtr_local_enqueue(struct qrtr_node *node, struct sk_buff *skb,
+ 	if (!ipc || &ipc->sk == skb->sk) { /* do not send to self */
+ 		if (ipc)
+ 			qrtr_port_put(ipc);
++		/* A remote node addressing a port nobody bound here: this is
++		 * the only trace of the modem trying to reach a host service
++		 * we are not running. */
++		if (from->sq_node && from->sq_node != qrtr_local_nid)
++			pr_info("qrtr: no port %d for type 0x%x from %d:%d\n",
++				to->sq_port, type,
++				from->sq_node, from->sq_port);
+ 		kfree_skb(skb);
+ 		return -ENODEV;
+ 	}
+@@ -1021,7 +1065,37 @@ static int qrtr_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
+ 		}
+ 		enqueue_fn = qrtr_bcast_enqueue;
+ 	} else if (addr->sq_node == ipc->us.sq_node) {
+-		enqueue_fn = qrtr_local_enqueue;
++		/*
++		 * lmi: a remote endpoint may report the same node id we use
++		 * locally. The SDX55M does not (it is node 2, see the
++		 * "pkt hello from 2:-2" line in dmesg), but a port number is
++		 * only unique per node, so "sq_node == qrtr_local_nid" alone
++		 * does not prove the destination is local: a packet addressed
++		 * to (local_nid, port) can legitimately belong to a remote
++		 * endpoint that happens to share the id.
++		 *
++		 * The old code always took the local path here and returned
++		 * -ENODEV when nothing was bound. lookup_notify() swallows
++		 * -ENODEV, so such a packet was answered with silence and the
++		 * sender only saw a timeout.
++		 *
++		 * Keep local delivery for anything that has a listener here and
++		 * only fall back to the endpoint when nothing is bound.
++		 */
++		struct qrtr_sock *local;
++
++		local = qrtr_port_lookup(addr->sq_port);
++		if (local) {
++			qrtr_port_put(local);
++			enqueue_fn = qrtr_local_enqueue;
++		} else {
++			node = qrtr_node_lookup(addr->sq_node);
++			if (!node) {
++				release_sock(sk);
++				return -ENODEV;
++			}
++			enqueue_fn = qrtr_node_enqueue;
++		}
+ 	} else {
+ 		node = qrtr_node_lookup(addr->sq_node);
+ 		if (!node) {
+diff --git a/net/qrtr/ns.c b/net/qrtr/ns.c
+index bcb090ee7..189d5695e 100644
+--- a/net/qrtr/ns.c
++++ b/net/qrtr/ns.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <linux/module.h>
++#include <linux/delay.h>
+ #include <linux/qrtr.h>
+ #include <linux/workqueue.h>
+ #include <net/sock.h>
+@@ -226,13 +227,22 @@ static int announce_servers(struct sockaddr_qrtr *sq)
+ 
+ 	/* Announce the list of servers registered in this node */
+ 	xa_for_each(&node->servers, index, srv) {
++		int tries = 20;
++
+ 		ret = service_announce_new(sq, srv);
++		while (ret == -EAGAIN && tries--) {
++			/* Endpoint TX ring is momentarily full; a short nap is
++			 * enough for the remote to drain it. */
++			msleep(5);
++			ret = service_announce_new(sq, srv);
++		}
+ 		if (ret < 0) {
+ 			if (ret == -ENODEV)
+ 				continue;
+ 
+-			pr_err("failed to announce new service\n");
+-			return ret;
++			pr_err("failed to announce new service %u:%u: %d\n",
++			       srv->service, srv->instance, ret);
++			continue;
+ 		}
+ 	}
+ 	return 0;
+@@ -329,7 +339,11 @@ static int server_del(struct qrtr_node *node, unsigned int port, bool bcast)
+ 
+ static int ctrl_cmd_hello(struct sockaddr_qrtr *sq)
+ {
+-	return announce_servers(sq);
++	int ret = announce_servers(sq);
++
++	pr_info("qrtr-ns: hello from %d:%d -> %d\n",
++		sq->sq_node, sq->sq_port, ret);
++	return ret;
+ }
+ 
+ static int ctrl_cmd_bye(struct sockaddr_qrtr *from)
+@@ -385,6 +399,22 @@ static int ctrl_cmd_bye(struct sockaddr_qrtr *from)
+ 	ret = 0;
+ 
+ delete_node:
++	/* lmi: a remote node that goes away takes its lookups with it, otherwise
++	 * repeated modem boots leak entries until QRTR_NS_MAX_LOOKUPS is hit. */
++	{
++		struct qrtr_lookup *lookup;
++		struct list_head *tmp, *li;
++
++		list_for_each_safe(li, tmp, &qrtr_ns.lookups) {
++			lookup = container_of(li, struct qrtr_lookup, li);
++			if (lookup->sq.sq_node != from->sq_node)
++				continue;
++			list_del(&lookup->li);
++			kfree(lookup);
++			qrtr_ns.lookup_count--;
++		}
++	}
++
+ 	xa_erase(&nodes, from->sq_node);
+ 	kfree(node);
+ 	node_count--;
+@@ -543,9 +573,20 @@ static int ctrl_cmd_new_lookup(struct sockaddr_qrtr *from,
+ 	unsigned long node_idx;
+ 	unsigned long srv_idx;
+ 
+-	/* Accept only local observers */
+-	if (from->sq_node != qrtr_ns.local_node)
+-		return -EINVAL;
++	/*
++	 * lmi: serve lookups from remote processors too.
++	 *
++	 * Upstream only answers "local observers", so a NEW_LOOKUP arriving
++	 * from the modem over MHI is rejected with -EINVAL and the request is
++	 * silently dropped. Qualcomm's downstream name server does serve remote
++	 * nodes, and the modem depends on it: without an answer every
++	 * modem->host service resolution fails, which is what the SDX55M
++	 * reports as "could not resolve remote host" in
++	 * tftp_socket_ipcr_modem.c. Log the request as well, because the name
++	 * server is otherwise completely silent.
++	 */
++	pr_info("qrtr-ns: lookup [0x%x:%d] from node %d port %d\n",
++		service, instance, from->sq_node, from->sq_port);
+ 
+ 	if (qrtr_ns.lookup_count >= QRTR_NS_MAX_LOOKUPS) {
+ 		pr_err_ratelimited("QRTR client node exceeds max lookup limit!\n");
+@@ -646,6 +687,14 @@ static void qrtr_ns_worker(struct work_struct *work)
+ 			trace_qrtr_ns_message(qrtr_ctrl_pkt_strings[cmd],
+ 					      sq.sq_node, sq.sq_port);
+ 
++		/* Every control packet, whoever sent it: the modem's view of
++		 * the bus is only visible here, ftrace is not compiled in. */
++		pr_info("qrtr-ns: pkt %s from %d:%d\n",
++			cmd < ARRAY_SIZE(qrtr_ctrl_pkt_strings) &&
++			qrtr_ctrl_pkt_strings[cmd] ?
++				qrtr_ctrl_pkt_strings[cmd] : "?",
++			sq.sq_node, sq.sq_port);
++
+ 		ret = 0;
+ 		switch (cmd) {
+ 		case QRTR_TYPE_HELLO:
+@@ -690,8 +739,11 @@ static void qrtr_ns_worker(struct work_struct *work)
+ 		}
+ 
+ 		if (ret < 0)
+-			pr_err_ratelimited("failed while handling packet from %d:%d",
+-			       sq.sq_node, sq.sq_port);
++			pr_err_ratelimited("failed while handling %s from %d:%d: %d\n",
++			       cmd < ARRAY_SIZE(qrtr_ctrl_pkt_strings) &&
++			       qrtr_ctrl_pkt_strings[cmd] ?
++			       qrtr_ctrl_pkt_strings[cmd] : "?",
++			       sq.sq_node, sq.sq_port, ret);
+ 	}
+ 
+ 	kfree(recv_buf);

@@ -1,0 +1,6 @@
+# 把历史上的临时身份统一到同一个名字/邮箱。
+# 历史已经在首次发布前重写过，这里只用于显示与后续提交。
+jin <dudulu@88.com> <jin@local>
+jin <dudulu@88.com> <jin@localhost>
+jin <dudulu@88.com> <bringup@localhost>
+jin <dudulu@88.com> <lmi@localhost>

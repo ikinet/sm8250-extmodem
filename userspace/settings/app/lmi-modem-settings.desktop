@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=移动数据
+Name[en]=Mobile Data
+Comment=配置 SDX55M 移动数据（APN、DNS、路由）
+Exec=/usr/local/bin/lmi-modem-settings
+Icon=network-mobile-on
+Terminal=false
+Categories=Settings;Network;
+Keywords=modem;apn;mobile;移动数据;移动网络;
+StartupWMClass=lmi-modem-settings

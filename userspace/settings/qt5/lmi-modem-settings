@@ -1,0 +1,23 @@
+#!/bin/sh
+# enuma 移动数据设置（Kirigami / PySide2）
+#
+# 从桌面图标或终端启动都走这里。Qt 5 在 Wayland 会话里如果拿不到
+# WAYLAND_DISPLAY 会退回 xcb，然后因为 DISPLAY 不可用直接崩掉；这里
+# 显式选平台，避免从 SSH/非会话环境拉起时白屏或报 "could not connect"。
+COLLECT=$(dirname "$0")
+if [ -z "$WAYLAND_DISPLAY" ] && [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/wayland-0" ]; then
+    WAYLAND_DISPLAY=wayland-0
+    export WAYLAND_DISPLAY
+fi
+
+case "${XDG_SESSION_TYPE:-}" in
+wayland|x11)
+    QT_QPA_PLATFORM=${XDG_SESSION_TYPE}
+    ;;
+esac
+if [ -n "$WAYLAND_DISPLAY" ]; then
+    QT_QPA_PLATFORM=wayland
+fi
+export QT_QPA_PLATFORM
+
+exec python3 /usr/local/lib/lmi-modem-settings/main.py "$@"

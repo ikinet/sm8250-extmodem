@@ -1,0 +1,499 @@
+diff --git a/drivers/net/mhi_net.c b/drivers/net/mhi_net.c
+index 5eb6b461f50b..d88e7bda8873 100644
+--- a/drivers/net/mhi_net.c
++++ b/drivers/net/mhi_net.c
+@@ -4,7 +4,9 @@
+  * Copyright (C) 2020 Linaro Ltd <loic.poulain@linaro.org>
+  */
+ 
++#include <linux/etherdevice.h>
+ #include <linux/if_arp.h>
++#include <linux/if_ether.h>
+ #include <linux/mhi.h>
+ #include <linux/module.h>
+ #include <linux/netdevice.h>
+@@ -15,6 +17,58 @@
+ #define MHI_NET_MAX_MTU		0xffff
+ #define MHI_NET_DEFAULT_MTU	0x4000
+ 
++/*
++ * M338: the SDX55M only accepts QMAPv5 frames on IP_HW0.  Android's stack is
++ * rmnet_data* -> rmnet_mhi0 (mhi_netdev) -> MHI, and every uplink frame on the
++ * wire starts with
++ *
++ *	40 <mux> <pkt_len BE16> 04 80 00 00 <IP packet>
++ *
++ * where 0x40 is rmnet_map_header{pad_len=0, next_hdr=1, cd_bit=0},
++ * 0x04 is rmnet_map_v5_csum_header{header_type=2} and 0x80 sets
++ * csum_valid_required.  pkt_len covers the IP packet plus any pad bytes, not
++ * the QMAP headers (rmnet_map_add_map_header(): map_datalen = skb->len - hdrlen).
++ *
++ * Sending a bare IP packet makes the modem parse 0x45 as a QMAP header
++ * (pad_len=5, next_hdr=1, mux_id=0, pkt_len=60) and drop the frame after
++ * counting it, which is exactly the rx_pkts_drop-is-a-byte-counter behaviour
++ * M331 measured.  Sending a 4-byte QMAP header without next_hdr is rejected
++ * even earlier, before the counters (M332).
++ */
++#define MHI_NET_QMAP_HDR_LEN	8
++
++/*
++ * M428: 32 KB RX buffers, same as Android's MHI_NETDEV_RX_BUFF_SZ.
++ *
++ * mhi_cntrl->mru is never assigned in this tree (mru_default in
++ * pci_generic.c is dead code), so the old code fell back to ndev->mtu and
++ * handed the modem 1400-byte buffers.  The modem then puts exactly one QMAP
++ * packet (1408 B) in every MHI transfer and the DL tops out at ~100
++ * transfers/s = ~140 KB/s no matter how many TCP streams run.  With 32 KB
++ * buffers it aggregates up to 9 packets per transfer.
++ */
++#define MHI_NET_RX_BUFF_SZ	0x8000
++
++static unsigned int qmap_mux = 3;
++module_param(qmap_mux, uint, 0644);
++MODULE_PARM_DESC(qmap_mux, "QMAP mux id for uplink frames (default 3, the one Android uses for IPv4)");
++
++static bool qmap_enable = true;
++module_param(qmap_enable, bool, 0644);
++MODULE_PARM_DESC(qmap_enable, "Wrap uplink IPv4 packets in QMAPv5 (default on)");
++
++static unsigned int qmap_debug;
++module_param(qmap_debug, uint, 0644);
++MODULE_PARM_DESC(qmap_debug, "Print the first N uplink QMAP headers, then stop");
++
++static unsigned int rx_debug;
++module_param(rx_debug, uint, 0644);
++MODULE_PARM_DESC(rx_debug, "Print the first N downlink frames (len + first 32 bytes)");
++
++static unsigned int rx_dump;
++module_param(rx_dump, uint, 0644);
++MODULE_PARM_DESC(rx_dump, "Hexdump the first N downlink frames (up to 320 bytes each)");
++
+ struct mhi_net_stats {
+ 	u64_stats_t rx_packets;
+ 	u64_stats_t rx_bytes;
+@@ -37,12 +91,26 @@ struct mhi_net_dev {
+ 	u32 rx_queue_sz;
+ 	int msg_enable;
+ 	unsigned int mru;
++	/* M339: the IP_HW0_RSC companion channel.  The modem keeps the whole
++	 * data path closed until this one is started, and Android queues RX
++	 * buffers on it in addition to chan 101.
++	 */
++	struct mhi_device *rsc_mdev;
++	u32 rsc_rx_queue_sz;
+ };
+ 
+ struct mhi_device_info {
+ 	const char *netname;
++	bool rsc;	/* companion channel: no netdev, just start + RX buffers */
+ };
+ 
++/* The IP_HW0_RSC companion channel has to be started for the primary one, but
++ * the two probe in an unspecified order, so remember whichever arrives first.
++ */
++static struct mhi_net_dev *mhi_net_primary;
++static struct mhi_device *mhi_net_rsc_dev;
++static bool mhi_net_rsc_started;
++
+ static int mhi_ndo_open(struct net_device *ndev)
+ {
+ 	struct mhi_net_dev *mhi_netdev = netdev_priv(ndev);
+@@ -69,12 +137,76 @@ static int mhi_ndo_stop(struct net_device *ndev)
+ 	return 0;
+ }
+ 
++/*
++ * Prepend the 8-byte QMAPv5 header the modem expects.  Padding is appended to
++ * the payload (rmnet does the same: skb_put(skb, padding)), and pkt_len counts
++ * payload+padding, never the headers.
++ */
++static int mhi_net_qmap_push(struct sk_buff *skb)
++{
++	unsigned int len = skb->len;
++	unsigned int pad = (4 - (len & 3)) & 3;
++	u8 *hdr;
++
++	if (unlikely(!len))
++		return -EINVAL;
++
++	if (skb_headroom(skb) < MHI_NET_QMAP_HDR_LEN ||
++	    skb_tailroom(skb) < pad) {
++		if (pskb_expand_head(skb, MHI_NET_QMAP_HDR_LEN, pad, GFP_ATOMIC))
++			return -ENOMEM;
++	}
++
++	if (pad)
++		skb_put_zero(skb, pad);
++
++	hdr = skb_push(skb, MHI_NET_QMAP_HDR_LEN);
++	hdr[0] = 0x40 | pad;		/* next_hdr=1, cd_bit=0, pad_len */
++	hdr[1] = qmap_mux;
++	hdr[2] = (len + pad) >> 8;
++	hdr[3] = (len + pad) & 0xff;
++	hdr[4] = 0x04;			/* v5 csum header, header_type=2 */
++	/*
++	 * csum_valid_required asks the modem to complete an offloaded L4
++	 * checksum, so it may only be set when the stack actually left the
++	 * checksum partial.  rmnet sets it from skb->ip_summed ==
++	 * CHECKSUM_PARTIAL; this driver advertises no csum features, so the
++	 * stack always hands us a finished checksum and the bit must stay 0.
++	 * Setting it unconditionally made the modem drop every uplink frame
++	 * (tx_pkts_ok stayed 0) and, with the endpoint left in raw-ip mode,
++	 * made it assert with ERRFATAL.
++	 */
++	hdr[5] = (skb->ip_summed == CHECKSUM_PARTIAL) ? 0x80 : 0x00;
++	hdr[6] = 0x00;
++	hdr[7] = 0x00;
++
++	if (qmap_debug) {
++		qmap_debug--;
++		pr_info("mhi_net: QMAP tx payload=%u pad=%u hdr=%02x %02x %02x %02x %02x %02x %02x %02x ip=%02x%02x%02x%02x\n",
++			len, pad, hdr[0], hdr[1], hdr[2], hdr[3],
++			hdr[4], hdr[5], hdr[6], hdr[7],
++			hdr[8], hdr[9], hdr[10], hdr[11]);
++	}
++
++	return 0;
++}
++
+ static netdev_tx_t mhi_ndo_xmit(struct sk_buff *skb, struct net_device *ndev)
+ {
+ 	struct mhi_net_dev *mhi_netdev = netdev_priv(ndev);
+ 	struct mhi_device *mdev = mhi_netdev->mdev;
+ 	int err;
+ 
++	if (qmap_enable && skb->protocol == htons(ETH_P_IP)) {
++		err = mhi_net_qmap_push(skb);
++		if (unlikely(err)) {
++			net_err_ratelimited("%s: Failed to build QMAP header (%d)\n",
++					    ndev->name, err);
++			dev_kfree_skb_any(skb);
++			goto exit_drop;
++		}
++	}
++
+ 	err = mhi_queue_skb(mdev, DMA_TO_DEVICE, skb, skb->len, MHI_EOT);
+ 	if (unlikely(err)) {
+ 		net_err_ratelimited("%s: Failed to queue TX buf (%d)\n",
+@@ -128,9 +260,16 @@ static const struct net_device_ops mhi_netdev_ops = {
+ static void mhi_net_setup(struct net_device *ndev)
+ {
+ 	ndev->header_ops = NULL;  /* No header */
+-	ndev->type = ARPHRD_RAWIP;
++	/* ARPHRD_RAWIP is not a link type NetworkManager knows, so the interface
++	 * stayed permanently "unmanaged" and the desktop network settings could
++	 * not see it at all.  Present it as Ethernet instead: header_ops is NULL
++	 * and IFF_NOARP is set, so no L2 header is ever prepended and no ARP is
++	 * attempted -- only the classification changes.
++	 */
++	ndev->type = ARPHRD_ETHER;
+ 	ndev->hard_header_len = 0;
+-	ndev->addr_len = 0;
++	ndev->addr_len = ETH_ALEN;
++	eth_hw_addr_random(ndev);
+ 	ndev->flags = IFF_POINTOPOINT | IFF_NOARP;
+ 	ndev->netdev_ops = &mhi_netdev_ops;
+ 	ndev->mtu = MHI_NET_DEFAULT_MTU;
+@@ -165,6 +304,71 @@ static struct sk_buff *mhi_net_skb_agg(struct mhi_net_dev *mhi_netdev,
+ 	return mhi_netdev->skbagg_head;
+ }
+ 
++/*
++ * M428: split an aggregated QMAPv5 DL frame into one skb per data packet.
++ *
++ * The old code (mhi_net_qmap_pull) stripped the framing of the first data
++ * frame and dropped the rest, which only worked while RX buffers were
++ * MTU-sized and every transfer carried a single packet.  With 32 KB buffers
++ * the modem packs up to 9 packets per transfer and the rest would be lost,
++ * which TCP sees as loss.  Each packet is copied into its own skb; the source
++ * skb is freed by the caller.
++ */
++static void mhi_net_hexdump(const char *tag, const u8 *data, unsigned int len,
++			    unsigned int max)
++{
++	char buf[3 * 64 + 1];
++	unsigned int i, j;
++
++	len = min(len, max);
++	for (i = 0; i < len; i += 64) {
++		unsigned int chunk = min_t(unsigned int, 64, len - i);
++
++		for (j = 0; j < chunk; j++)
++			sprintf(buf + 3 * j, "%02x ", data[i + j]);
++		buf[3 * chunk] = 0;
++		pr_info("mhi_net: %s %03u: %s\n", tag, i, buf);
++	}
++}
++
++static unsigned int mhi_net_qmap_split(struct net_device *ndev,
++				       struct sk_buff *skb,
++				       struct sk_buff_head *list)
++{
++	unsigned int off = 0, n = 0;
++
++	while (skb->len - off >= 4) {
++		u8 *data = skb->data + off;
++		u8 flags = data[0];
++		bool cd = flags & 0x80;
++		unsigned int pad = flags & 0x3f;
++		unsigned int plen = (data[2] << 8) | data[3];
++		unsigned int hdr_len = 4 + ((flags & 0x40) ? 4 : 0);
++		unsigned int total = cd ? 4 + plen : hdr_len + plen;
++		struct sk_buff *nskb;
++		unsigned int dlen;
++
++		if (total > skb->len - off)
++			break;
++
++		if (!cd) {
++			if (plen < pad)
++				break;
++			dlen = plen - pad;
++			nskb = netdev_alloc_skb(ndev, dlen);
++			if (!nskb)
++				break;
++			skb_put(nskb, dlen);
++			memcpy(nskb->data, data + hdr_len, dlen);
++			__skb_queue_tail(list, nskb);
++			n++;
++		}
++		off += total;
++	}
++
++	return n;
++}
++
+ static void mhi_net_dl_callback(struct mhi_device *mhi_dev,
+ 				struct mhi_result *mhi_res)
+ {
+@@ -202,12 +406,88 @@ static void mhi_net_dl_callback(struct mhi_device *mhi_dev,
+ 	} else {
+ 		skb_put(skb, mhi_res->bytes_xferd);
+ 
++		if (rx_debug) {
++			rx_debug--;
++			pr_info("mhi_net: DL %s len=%u data=%*phN\n", mhi_dev->name,
++				mhi_res->bytes_xferd,
++				(int)min_t(u32, mhi_res->bytes_xferd, 32),
++				skb->data);
++		}
++
+ 		if (mhi_netdev->skbagg_head) {
+ 			/* Aggregate the final fragment */
+ 			skb = mhi_net_skb_agg(mhi_netdev, skb);
+ 			mhi_netdev->skbagg_head = NULL;
+ 		}
+ 
++		if (qmap_enable) {
++			struct sk_buff_head list;
++			struct sk_buff *p;
++			unsigned int n;
++
++			/*
++			 * M429: a QMAP packet larger than the RX buffer (the
++			 * modem coalesces up to ~46 KB) comes back as several
++			 * -EOVERFLOW transfers that mhi_net_skb_agg() chains
++			 * through frag_list.  Those fragments are NOT part of
++			 * skb->data, so walking the QMAP headers linearly
++			 * would read past the first fragment: every packet in
++			 * the tail was lost and the parser produced thousands
++			 * of bogus skbs out of unrelated memory.  Linearize
++			 * first so the whole QMAP stream is contiguous.
++			 */
++			if (skb_is_nonlinear(skb) && skb_linearize(skb)) {
++				dev_kfree_skb_any(skb);
++				u64_stats_update_begin(&mhi_netdev->stats.rx_syncp);
++				u64_stats_inc(&mhi_netdev->stats.rx_errors);
++				u64_stats_update_end(&mhi_netdev->stats.rx_syncp);
++				goto refill;
++			}
++
++			__skb_queue_head_init(&list);
++			n = mhi_net_qmap_split(mhi_netdev->ndev, skb, &list);
++			if (rx_dump) {
++				rx_dump--;
++				pr_info("mhi_net: FRAME len=%u npkts=%u\n",
++					skb->len, n);
++				mhi_net_hexdump("FRAME", skb->data, skb->len,
++						320);
++			}
++			dev_kfree_skb_any(skb);
++
++			if (!n) {
++				/* No data frame inside (command-only or
++				 * malformed): nothing to deliver.
++				 */
++				u64_stats_update_begin(&mhi_netdev->stats.rx_syncp);
++				u64_stats_inc(&mhi_netdev->stats.rx_errors);
++				u64_stats_update_end(&mhi_netdev->stats.rx_syncp);
++				goto refill;
++			}
++
++			while ((p = __skb_dequeue(&list))) {
++				switch (p->data[0] & 0xf0) {
++				case 0x40:
++					p->protocol = htons(ETH_P_IP);
++					break;
++				case 0x60:
++					p->protocol = htons(ETH_P_IPV6);
++					break;
++				default:
++					p->protocol = htons(ETH_P_MAP);
++					break;
++				}
++
++				u64_stats_update_begin(&mhi_netdev->stats.rx_syncp);
++				u64_stats_inc(&mhi_netdev->stats.rx_packets);
++				u64_stats_add(&mhi_netdev->stats.rx_bytes, p->len);
++				u64_stats_update_end(&mhi_netdev->stats.rx_syncp);
++				__netif_rx(p);
++			}
++
++			goto refill;
++		}
++
+ 		switch (skb->data[0] & 0xf0) {
+ 		case 0x40:
+ 			skb->protocol = htons(ETH_P_IP);
+@@ -227,6 +507,7 @@ static void mhi_net_dl_callback(struct mhi_device *mhi_dev,
+ 		__netif_rx(skb);
+ 	}
+ 
++refill:
+ 	/* Refill if RX buffers queue becomes low */
+ 	if (free_desc_count >= mhi_netdev->rx_queue_sz / 2)
+ 		schedule_delayed_work(&mhi_netdev->rx_refill, 0);
+@@ -264,17 +545,15 @@ static void mhi_net_ul_callback(struct mhi_device *mhi_dev,
+ 		netif_wake_queue(ndev);
+ }
+ 
+-static void mhi_net_rx_refill_work(struct work_struct *work)
++static void mhi_net_queue_rx(struct mhi_net_dev *mhi_netdev,
++			     struct mhi_device *mdev)
+ {
+-	struct mhi_net_dev *mhi_netdev = container_of(work, struct mhi_net_dev,
+-						      rx_refill.work);
+ 	struct net_device *ndev = mhi_netdev->ndev;
+-	struct mhi_device *mdev = mhi_netdev->mdev;
+ 	struct sk_buff *skb;
+ 	unsigned int size;
+ 	int err;
+ 
+-	size = mhi_netdev->mru ? mhi_netdev->mru : READ_ONCE(ndev->mtu);
++	size = MHI_NET_RX_BUFF_SZ;
+ 
+ 	while (!mhi_queue_is_full(mdev, DMA_FROM_DEVICE)) {
+ 		skb = netdev_alloc_skb(ndev, size);
+@@ -294,6 +573,38 @@ static void mhi_net_rx_refill_work(struct work_struct *work)
+ 		 */
+ 		cond_resched();
+ 	}
++}
++
++static void mhi_net_try_start_rsc(void)
++{
++	if (!mhi_net_primary || !mhi_net_rsc_dev || mhi_net_rsc_started)
++		return;
++
++	dev_set_drvdata(&mhi_net_rsc_dev->dev, mhi_net_primary);
++	if (mhi_prepare_for_transfer(mhi_net_rsc_dev)) {
++		dev_set_drvdata(&mhi_net_rsc_dev->dev, NULL);
++		return;
++	}
++
++	mhi_net_primary->rsc_mdev = mhi_net_rsc_dev;
++	mhi_net_primary->rsc_rx_queue_sz =
++		mhi_get_free_desc_count(mhi_net_rsc_dev, DMA_FROM_DEVICE);
++	mhi_net_rsc_started = true;
++	pr_info("mhi_net: IP_HW0_RSC started, %u rx buffers\n",
++		mhi_net_primary->rsc_rx_queue_sz);
++	schedule_delayed_work(&mhi_net_primary->rx_refill, 0);
++}
++
++static void mhi_net_rx_refill_work(struct work_struct *work)
++{
++	struct mhi_net_dev *mhi_netdev = container_of(work, struct mhi_net_dev,
++						      rx_refill.work);
++	struct mhi_device *mdev = mhi_netdev->mdev;
++
++	mhi_net_queue_rx(mhi_netdev, mdev);
++
++	if (mhi_netdev->rsc_mdev)
++		mhi_net_queue_rx(mhi_netdev, mhi_netdev->rsc_mdev);
+ 
+ 	/* If we're still starved of rx buffers, reschedule later */
+ 	if (mhi_get_free_desc_count(mdev, DMA_FROM_DEVICE) == mhi_netdev->rx_queue_sz)
+@@ -336,6 +647,8 @@ static void mhi_net_dellink(struct mhi_device *mhi_dev, struct net_device *ndev)
+ {
+ 	struct mhi_net_dev *mhi_netdev = netdev_priv(ndev);
+ 
++	mhi_net_primary = NULL;
++
+ 	unregister_netdev(ndev);
+ 
+ 	mhi_unprepare_from_transfer(mhi_dev);
+@@ -354,6 +667,15 @@ static int mhi_net_probe(struct mhi_device *mhi_dev,
+ 	struct net_device *ndev;
+ 	int err;
+ 
++	if (info->rsc) {
++		/* Companion channel: no netdev, only start it and feed RX
++		 * buffers so the modem opens the data path.
++		 */
++		mhi_net_rsc_dev = mhi_dev;
++		mhi_net_try_start_rsc();
++		return 0;
++	}
++
+ 	ndev = alloc_netdev(sizeof(struct mhi_net_dev), info->netname,
+ 			    NET_NAME_PREDICTABLE, mhi_net_setup);
+ 	if (!ndev)
+@@ -367,13 +689,27 @@ static int mhi_net_probe(struct mhi_device *mhi_dev,
+ 		return err;
+ 	}
+ 
++	mhi_net_primary = netdev_priv(ndev);
++	mhi_net_try_start_rsc();
++
+ 	return 0;
+ }
+ 
+ static void mhi_net_remove(struct mhi_device *mhi_dev)
+ {
+-	struct mhi_net_dev *mhi_netdev = dev_get_drvdata(&mhi_dev->dev);
++	struct mhi_net_dev *mhi_netdev;
++
++	if (mhi_net_rsc_dev == mhi_dev) {
++		mhi_net_rsc_dev = NULL;
++		mhi_net_rsc_started = false;
++		if (mhi_net_primary)
++			mhi_net_primary->rsc_mdev = NULL;
++		mhi_unprepare_from_transfer(mhi_dev);
++		dev_set_drvdata(&mhi_dev->dev, NULL);
++		return;
++	}
+ 
++	mhi_netdev = dev_get_drvdata(&mhi_dev->dev);
+ 	mhi_net_dellink(mhi_dev, mhi_netdev->ndev);
+ }
+ 
+@@ -381,6 +717,10 @@ static const struct mhi_device_info mhi_hwip0 = {
+ 	.netname = "mhi_hwip%d",
+ };
+ 
++static const struct mhi_device_info mhi_hwip0_rsc = {
++	.rsc = true,
++};
++
+ static const struct mhi_device_info mhi_swip0 = {
+ 	.netname = "mhi_swip%d",
+ };
+@@ -388,6 +728,8 @@ static const struct mhi_device_info mhi_swip0 = {
+ static const struct mhi_device_id mhi_net_id_table[] = {
+ 	/* Hardware accelerated data PATH (to modem IPA), protocol agnostic */
+ 	{ .chan = "IP_HW0", .driver_data = (kernel_ulong_t)&mhi_hwip0 },
++	/* Companion DL channel of the same data path (M339) */
++	{ .chan = "IP_HW0_RSC", .driver_data = (kernel_ulong_t)&mhi_hwip0_rsc },
+ 	/* Software data PATH (to modem CPU) */
+ 	{ .chan = "IP_SW0", .driver_data = (kernel_ulong_t)&mhi_swip0 },
+ 	{}

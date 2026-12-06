@@ -1,0 +1,3 @@
+#!/bin/sh
+# lmi 移动数据设置（Kirigami / PySide6）
+exec python3 /usr/local/lib/lmi-modem-settings/main.py "$@"

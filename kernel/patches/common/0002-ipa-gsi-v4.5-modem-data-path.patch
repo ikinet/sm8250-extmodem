@@ -1,0 +1,1469 @@
+diff --git a/drivers/net/ipa/data/ipa_data-v4.5.c b/drivers/net/ipa/data/ipa_data-v4.5.c
+index 730d8c43a45c..b9c4cbe629ca 100644
+--- a/drivers/net/ipa/data/ipa_data-v4.5.c
++++ b/drivers/net/ipa/data/ipa_data-v4.5.c
+@@ -61,7 +61,17 @@ static const struct ipa_qsb_data ipa_qsb_data[] = {
+ static const struct ipa_gsi_endpoint_data ipa_gsi_endpoint_data[] = {
+ 	[IPA_ENDPOINT_AP_COMMAND_TX] = {
+ 		.ee_id		= GSI_EE_AP,
+-		.channel_id	= 9,
++		/* The GSI virtual-channel-to-pipe table on this device (kona,
++		 * programmed by Trust Zone before the AP boots) does NOT use
++		 * the channel numbers from the downstream ipa3_ep_mapping[]
++		 * table: channel 9 - the value downstream assigns to
++		 * IPA_CLIENT_APPS_CMD_PROD - takes doorbells but never fetches
++		 * a TRE and never reports an error.  Sweeping the channel ids
++		 * (module parameter cmd_chan) showed that channel 12 is the
++		 * one wired to IPA pipe 7; with it the very first immediate
++		 * command completes and the whole probe finishes.
++		 */
++		.channel_id	= 12,
+ 		.endpoint_id	= 7,
+ 		.toward_ipa	= true,
+ 		.channel = {
+diff --git a/drivers/net/ipa/gsi.c b/drivers/net/ipa/gsi.c
+index 624649484d62..5e6d60d786ea 100644
+--- a/drivers/net/ipa/gsi.c
++++ b/drivers/net/ipa/gsi.c
+@@ -814,7 +814,16 @@ static void gsi_channel_trans_quiesce(struct gsi_channel *channel)
+ 	/* Get the last transaction, and wait for it to complete */
+ 	trans = gsi_channel_trans_last(channel);
+ 	if (trans) {
+-		wait_for_completion(&trans->completion);
++		/* Bounded wait: this runs on the teardown path, including the
++		 * teardown of a probe that is failing precisely because the
++		 * channel stopped making progress.  An unbounded wait there
++		 * leaves the driver unloadable and the SoC unusable.
++		 */
++		if (!wait_for_completion_timeout(&trans->completion,
++						 GSI_TRANS_WAIT_TIMEOUT))
++			dev_warn(channel->gsi->dev,
++				 "channel %u still busy during quiesce\n",
++				 gsi_channel_id(channel));
+ 		gsi_trans_free(trans);
+ 	}
+ }
+@@ -867,17 +876,19 @@ static void gsi_channel_program(struct gsi_channel *channel, bool doorbell)
+ 	if (channel->command)
+ 		wrr_weight = reg_field_max(reg, WRR_WEIGHT);
+ 	val = reg_encode(reg, WRR_WEIGHT, wrr_weight);
+-
+ 	/* Max prefetch is 1 segment (do not set MAX_PREFETCH_FMASK) */
+ 
+ 	/* No need to use the doorbell engine starting at IPA v4.0 */
+ 	if (gsi->version < IPA_VERSION_4_0 && doorbell)
+ 		val |= reg_bit(reg, USE_DB_ENG);
+ 
+-	/* v4.0 introduces an escape buffer for prefetch.  We use it
+-	 * on all but the AP command channel.
++	/* v4.0 introduces an escape buffer for prefetch.  We use it on every
++	 * channel, including the AP command channel: the downstream driver
++	 * configures the kona command channel with GSI_ESCAPE_BUF_ONLY too,
++	 * and with plain prefetch buffers the channel accepts the doorbell
++	 * and then never fetches a TRE.
+ 	 */
+-	if (gsi->version >= IPA_VERSION_4_0 && !channel->command) {
++	if (gsi->version >= IPA_VERSION_4_0) {
+ 		/* If not otherwise set, prefetch buffers are used */
+ 		if (gsi->version < IPA_VERSION_4_5)
+ 			val |= reg_bit(reg, USE_ESCAPE_BUF_ONLY);
+@@ -1417,6 +1428,134 @@ static irqreturn_t gsi_isr(int irq, void *dev_id)
+ 	return IRQ_HANDLED;
+ }
+ 
++/* Dump the state that matters when a channel stops making progress.
++ * Read-only: safe to call from a context that already timed out.
++ */
++void gsi_state_dump(struct gsi *gsi, u32 channel_id, u32 evt_ring_id)
++{
++	struct gsi_channel *channel = &gsi->channel[channel_id];
++	struct gsi_evt_ring *evt_ring = &gsi->evt_ring[evt_ring_id];
++	struct device *dev = gsi->dev;
++	const struct reg *reg;
++	u32 val;
++
++	reg = gsi_reg(gsi, GSI_STATUS);
++	val = ioread32(gsi->virt + reg_offset(reg));
++	dev_err(dev, "  GSI_STATUS=0x%08x\n", val);
++
++	reg = gsi_reg(gsi, ERROR_LOG);
++	val = ioread32(gsi->virt + reg_offset(reg));
++	dev_err(dev, "  ERROR_LOG=0x%08x\n", val);
++
++	reg = gsi_reg(gsi, CNTXT_TYPE_IRQ);
++	val = ioread32(gsi->virt + reg_offset(reg));
++	dev_err(dev, "  CNTXT_TYPE_IRQ=0x%08x\n", val);
++
++	reg = gsi_reg(gsi, CNTXT_SRC_CH_IRQ);
++	val = ioread32(gsi->virt + reg_offset(reg));
++	dev_err(dev, "  CNTXT_SRC_CH_IRQ=0x%08x\n", val);
++
++	reg = gsi_reg(gsi, CNTXT_SRC_EV_CH_IRQ);
++	val = ioread32(gsi->virt + reg_offset(reg));
++	dev_err(dev, "  CNTXT_SRC_EV_CH_IRQ=0x%08x\n", val);
++
++	reg = gsi_reg(gsi, CNTXT_GSI_IRQ_STTS);
++	val = ioread32(gsi->virt + reg_offset(reg));
++	dev_err(dev, "  CNTXT_GSI_IRQ_STTS=0x%08x\n", val);
++
++	reg = gsi_reg(gsi, CH_C_CNTXT_0);
++	val = ioread32(gsi->virt + reg_n_offset(reg, channel_id));
++	dev_err(dev, "  ch%u CH_C_CNTXT_0=0x%08x\n", channel_id, val);
++
++	reg = gsi_reg(gsi, CH_C_CNTXT_1);
++	val = ioread32(gsi->virt + reg_n_offset(reg, channel_id));
++	dev_err(dev, "  ch%u CH_C_CNTXT_1=0x%08x\n", channel_id, val);
++
++	reg = gsi_reg(gsi, CH_C_CNTXT_2);
++	val = ioread32(gsi->virt + reg_n_offset(reg, channel_id));
++	dev_err(dev, "  ch%u CH_C_CNTXT_2=0x%08x (sw addr 0x%08llx)\n",
++		channel_id, val, (unsigned long long)channel->tre_ring.addr);
++
++	reg = gsi_reg(gsi, CH_C_CNTXT_3);
++	val = ioread32(gsi->virt + reg_n_offset(reg, channel_id));
++	dev_err(dev, "  ch%u CH_C_CNTXT_3=0x%08x\n", channel_id, val);
++
++	reg = gsi_reg(gsi, EV_CH_E_CNTXT_0);
++	val = ioread32(gsi->virt + reg_n_offset(reg, evt_ring_id));
++	dev_err(dev, "  ev%u EV_CH_E_CNTXT_0=0x%08x\n", evt_ring_id, val);
++
++	reg = gsi_reg(gsi, EV_CH_E_CNTXT_2);
++	val = ioread32(gsi->virt + reg_n_offset(reg, evt_ring_id));
++	dev_err(dev, "  ev%u EV_CH_E_CNTXT_2=0x%08x (sw addr 0x%08llx)\n",
++		evt_ring_id, val, (unsigned long long)evt_ring->ring.addr);
++
++	reg = gsi_reg(gsi, EV_CH_E_CNTXT_4);
++	val = ioread32(gsi->virt + reg_n_offset(reg, evt_ring_id));
++	dev_err(dev, "  ev%u EV_CH_E_CNTXT_4=0x%08x (hw rp, sw idx %u of %u)\n",
++		evt_ring_id, val, evt_ring->ring.index % evt_ring->ring.count,
++		evt_ring->ring.count);
++
++	dev_err(dev, "  ch%u sw: tre idx %u of %u, evt_ring %u\n",
++		channel_id, channel->tre_ring.index % channel->tre_ring.count,
++		channel->tre_ring.count, channel->evt_ring_id);
++
++	reg = gsi_reg(gsi, CH_C_QOS);
++	val = ioread32(gsi->virt + reg_n_offset(reg, channel_id));
++	dev_err(dev, "  ch%u CH_C_QOS=0x%08x\n", channel_id, val);
++
++	reg = gsi_reg(gsi, CH_C_SCRATCH_0);
++	val = ioread32(gsi->virt + reg_n_offset(reg, channel_id));
++	dev_err(dev, "  ch%u CH_C_SCRATCH_0=0x%08x\n", channel_id, val);
++
++	reg = gsi_reg(gsi, CH_C_SCRATCH_1);
++	val = ioread32(gsi->virt + reg_n_offset(reg, channel_id));
++	dev_err(dev, "  ch%u CH_C_SCRATCH_1=0x%08x\n", channel_id, val);
++
++	reg = gsi_reg(gsi, CH_C_SCRATCH_2);
++	val = ioread32(gsi->virt + reg_n_offset(reg, channel_id));
++	dev_err(dev, "  ch%u CH_C_SCRATCH_2=0x%08x\n", channel_id, val);
++
++	reg = gsi_reg(gsi, CH_C_SCRATCH_3);
++	val = ioread32(gsi->virt + reg_n_offset(reg, channel_id));
++	dev_err(dev, "  ch%u CH_C_SCRATCH_3=0x%08x\n", channel_id, val);
++
++	reg = gsi_reg(gsi, EV_CH_E_CNTXT_1);
++	val = ioread32(gsi->virt + reg_n_offset(reg, evt_ring_id));
++	dev_err(dev, "  ev%u EV_CH_E_CNTXT_1=0x%08x\n", evt_ring_id, val);
++
++	reg = gsi_reg(gsi, EV_CH_E_CNTXT_3);
++	val = ioread32(gsi->virt + reg_n_offset(reg, evt_ring_id));
++	dev_err(dev, "  ev%u EV_CH_E_CNTXT_3=0x%08x\n", evt_ring_id, val);
++
++	reg = gsi_reg(gsi, EV_CH_E_CNTXT_8);
++	val = ioread32(gsi->virt + reg_n_offset(reg, evt_ring_id));
++	dev_err(dev, "  ev%u EV_CH_E_CNTXT_8=0x%08x\n", evt_ring_id, val);
++
++	reg = gsi_reg(gsi, HW_PARAM_2);
++	val = ioread32(gsi->virt + reg_offset(reg));
++	dev_err(dev, "  HW_PARAM_2=0x%08x\n", val);
++
++	reg = gsi_reg(gsi, CNTXT_INTSET);
++	val = ioread32(gsi->virt + reg_offset(reg));
++	dev_err(dev, "  CNTXT_INTSET=0x%08x\n", val);
++
++	reg = gsi_reg(gsi, CNTXT_SCRATCH_0);
++	val = ioread32(gsi->virt + reg_offset(reg));
++	dev_err(dev, "  CNTXT_SCRATCH_0=0x%08x\n", val);
++
++	/* The TREs the hardware was asked to fetch, so a bad command can be
++	 * told apart from a ring that was never looked at.
++	 */
++	if (channel->tre_ring.virt) {
++		const u32 *tre = channel->tre_ring.virt;
++
++		dev_err(dev, "  tre[0]=0x%08x 0x%08x 0x%08x 0x%08x\n",
++			tre[0], tre[1], tre[2], tre[3]);
++		dev_err(dev, "  tre[1]=0x%08x 0x%08x 0x%08x 0x%08x\n",
++			tre[4], tre[5], tre[6], tre[7]);
++	}
++}
++
+ /* Init function for GSI IRQ lookup; there is no gsi_irq_exit() */
+ static int gsi_irq_init(struct gsi *gsi, struct platform_device *pdev)
+ {
+@@ -2241,6 +2380,7 @@ static int gsi_channel_init_one(struct gsi *gsi,
+ 	channel->gsi = gsi;
+ 	channel->toward_ipa = data->toward_ipa;
+ 	channel->command = command;
++	channel->endpoint_id = data->endpoint_id;
+ 	channel->trans_tre_max = data->channel.tlv_count;
+ 	channel->tre_count = tre_count;
+ 	channel->event_count = data->channel.event_count;
+diff --git a/drivers/net/ipa/gsi.h b/drivers/net/ipa/gsi.h
+index 9d8e05d950e3..b85e0ab39112 100644
+--- a/drivers/net/ipa/gsi.h
++++ b/drivers/net/ipa/gsi.h
+@@ -102,6 +102,7 @@ struct gsi_channel {
+ 	bool command;			/* AP command TX channel or not */
+ 
+ 	u8 trans_tre_max;		/* max TREs in a transaction */
++	u8 endpoint_id;			/* IPA endpoint (pipe) for this channel */
+ 	u16 tre_count;
+ 	u16 event_count;
+ 
+@@ -128,6 +129,12 @@ enum gsi_evt_ring_state {
+ 	GSI_EVT_RING_STATE_ERROR		= 0xf,
+ };
+ 
++/* How long to wait for a committed transaction to complete.  The hardware
++ * normally answers in microseconds; anything approaching seconds means the
++ * ring is not being consumed at all.
++ */
++#define GSI_TRANS_WAIT_TIMEOUT		msecs_to_jiffies(3000)
++
+ struct gsi_evt_ring {
+ 	struct gsi_channel *channel;
+ 	struct gsi_ring ring;
+@@ -221,6 +228,16 @@ void gsi_modem_channel_flow_control(struct gsi *gsi, u32 channel_id,
+  */
+ void gsi_channel_reset(struct gsi *gsi, u32 channel_id, bool doorbell);
+ 
++/**
++ * gsi_state_dump() - Report GSI state for a channel that stopped progressing
++ * @gsi:	GSI pointer
++ * @channel_id:	Channel whose state should be reported
++ * @evt_ring_id:	Event ring the channel is associated with
++ *
++ * Read-only diagnostic used when a transaction never completes.
++ */
++void gsi_state_dump(struct gsi *gsi, u32 channel_id, u32 evt_ring_id);
++
+ /**
+  * gsi_suspend() - Prepare the GSI subsystem for suspend
+  * @gsi:	GSI pointer
+diff --git a/drivers/net/ipa/gsi_trans.c b/drivers/net/ipa/gsi_trans.c
+index ecd9a3b8754f..123bf10f0635 100644
+--- a/drivers/net/ipa/gsi_trans.c
++++ b/drivers/net/ipa/gsi_trans.c
+@@ -610,8 +610,10 @@ void gsi_trans_commit(struct gsi_trans *trans, bool ring_db)
+ }
+ 
+ /* Commit a GSI transaction and wait for it to complete */
+-void gsi_trans_commit_wait(struct gsi_trans *trans)
++int gsi_trans_commit_wait(struct gsi_trans *trans)
+ {
++	int ret = 0;
++
+ 	if (!trans->used_count)
+ 		goto out_trans_free;
+ 
+@@ -619,10 +621,28 @@ void gsi_trans_commit_wait(struct gsi_trans *trans)
+ 
+ 	__gsi_trans_commit(trans, true);
+ 
+-	wait_for_completion(&trans->completion);
++	/* Never wait forever: a completion that does not arrive means the GSI
++	 * (or the IPA command engine behind it) is not consuming the ring, and
++	 * an uninterruptible wait here would wedge the driver probe with no
++	 * way to report what the hardware was doing.  Time out, dump the state
++	 * that matters, and let the caller unwind.
++	 */
++	if (!wait_for_completion_timeout(&trans->completion,
++					 GSI_TRANS_WAIT_TIMEOUT)) {
++		struct gsi *gsi = trans->gsi;
++		struct gsi_channel *channel = &gsi->channel[trans->channel_id];
++
++		dev_err(gsi->dev,
++			"channel %u transaction did not complete (%u commands)\n",
++			trans->channel_id, trans->used_count);
++		gsi_state_dump(gsi, trans->channel_id, channel->evt_ring_id);
++		ret = -ETIMEDOUT;
++	}
+ 
+ out_trans_free:
+ 	gsi_trans_free(trans);
++
++	return ret;
+ }
+ 
+ /* Process the completion of a transaction; called while polling */
+diff --git a/drivers/net/ipa/gsi_trans.h b/drivers/net/ipa/gsi_trans.h
+index c1b3386cbb9d..604768db9d1b 100644
+--- a/drivers/net/ipa/gsi_trans.h
++++ b/drivers/net/ipa/gsi_trans.h
+@@ -202,8 +202,10 @@ void gsi_trans_commit(struct gsi_trans *trans, bool ring_db);
+  * gsi_trans_commit_wait() - Commit a GSI transaction and wait for it
+  *			     to complete
+  * @trans:	Transaction to commit
++ *
++ * Return:	0 if the transaction completed, -ETIMEDOUT otherwise
+  */
+-void gsi_trans_commit_wait(struct gsi_trans *trans);
++int gsi_trans_commit_wait(struct gsi_trans *trans);
+ 
+ /**
+  * gsi_trans_read_byte() - Issue a single byte read TRE on a channel
+diff --git a/drivers/net/ipa/ipa_endpoint.c b/drivers/net/ipa/ipa_endpoint.c
+index 0bd9b9fbbf56..a742fdb42653 100644
+--- a/drivers/net/ipa/ipa_endpoint.c
++++ b/drivers/net/ipa/ipa_endpoint.c
+@@ -602,6 +602,7 @@ int ipa_endpoint_modem_exception_reset_all(struct ipa *ipa)
+ 	struct gsi_trans *trans;
+ 	u32 endpoint_id;
+ 	u32 count;
++	int ret;
+ 
+ 	/* We need one command per modem TX endpoint, plus the commands
+ 	 * that clear the pipeline.
+@@ -636,7 +637,9 @@ int ipa_endpoint_modem_exception_reset_all(struct ipa *ipa)
+ 
+ 	ipa_cmd_pipeline_clear_add(trans);
+ 
+-	gsi_trans_commit_wait(trans);
++	ret = gsi_trans_commit_wait(trans);
++	if (ret)
++		return ret;
+ 
+ 	ipa_cmd_pipeline_clear_wait(ipa);
+ 
+@@ -2048,6 +2051,9 @@ int ipa_endpoint_config(struct ipa *ipa)
+ 		return -ENOMEM;
+ 	ipa->available_count = limit;
+ 
++	dev_info(dev, "FLAVOR_0=0x%08x: %u cons, %u prod from %u (limit %u)\n",
++		 val, tx_count, rx_count, rx_base, limit);
++
+ 	/* Mark all supported RX and TX endpoints as available */
+ 	bitmap_set(ipa->available, 0, tx_count);
+ 	bitmap_set(ipa->available, rx_base, rx_count);
+diff --git a/drivers/net/ipa/ipa_main.c b/drivers/net/ipa/ipa_main.c
+index 14ac2d2faf7c..b53cab8acafd 100644
+--- a/drivers/net/ipa/ipa_main.c
++++ b/drivers/net/ipa/ipa_main.c
+@@ -71,6 +71,43 @@
+ #define IPA_FW_PATH_DEFAULT	"ipa_fws.mdt"
+ #define IPA_PAS_ID		15
+ 
++/* Debug aid: stop ipa_probe() right after stage N so a bus hang can be
++ * bisected from the console log.  0 runs the whole probe (normal).
++ */
++static int ipa_stage;
++module_param_named(stage, ipa_stage, int, 0444);
++MODULE_PARM_DESC(stage, "Stop ipa_probe after stage N (debug, 0 = full probe)");
++
++static bool ipa_mask_irq;
++module_param_named(mask_irq, ipa_mask_irq, bool, 0444);
++MODULE_PARM_DESC(mask_irq, "Mask IPA/GSI IRQs after request (diagnostic)");
++
++static bool ipa_skip_comp;
++module_param_named(skip_comp, ipa_skip_comp, bool, 0444);
++MODULE_PARM_DESC(skip_comp, "Skip COMP_CFG programming (GSI AXI ordering)");
++
++static bool ipa_touch;
++module_param_named(touch, ipa_touch, bool, 0444);
++MODULE_PARM_DESC(touch, "Read GSI and IPA version registers then stop (debug)");
++
++/* Debug aid: override the GSI channel id used by the AP command TX endpoint.
++ * On IPA v3.1 and later Trust Zone owns GSI_MAP_EE_n_CH_k_VP_TABLE (which
++ * channel is wired to which IPA pipe) and that table is neither readable nor
++ * writable from the AP.  Sweeping channel ids is the only way to find out
++ * whether the channel ipa_data picks is really routed to IPA pipe 7.
++ * -1 keeps whatever the SoC data file says.
++ */
++static int ipa_cmd_chan = -1;
++module_param_named(cmd_chan, ipa_cmd_chan, int, 0444);
++MODULE_PARM_DESC(cmd_chan, "GSI channel id for AP command TX (-1 = data default)");
++
++static int ipa_stage_done(struct device *dev, int stage, const char *what)
++{
++	dev_info(dev, "stage %d ok: %s\n", stage, what);
++
++	return (ipa_stage && stage >= ipa_stage) ? -EINVAL : 0;
++}
++
+ /* Shift of 19.2 MHz timestamp to achieve lower resolution timestamps */
+ /* IPA v5.5+ does not specify Qtime timestamp config for DPL */
+ #define DPL_TIMESTAMP_SHIFT	14	/* ~1.172 kHz, ~853 usec per tick */
+@@ -118,6 +155,9 @@ int ipa_setup(struct ipa *ipa)
+ 	ret = gsi_setup(&ipa->gsi);
+ 	if (ret)
+ 		return ret;
++	ret = ipa_stage_done(dev, 21, "gsi_setup");
++	if (ret)
++		goto err_gsi_teardown;
+ 
+ 	ipa_endpoint_setup(ipa);
+ 
+@@ -128,12 +168,21 @@ int ipa_setup(struct ipa *ipa)
+ 	ret = ipa_endpoint_enable_one(command_endpoint);
+ 	if (ret)
+ 		goto err_endpoint_teardown;
++	ret = ipa_stage_done(dev, 22, "cmd endpoint");
++	if (ret)
++		goto err_command_disable;
+ 
+ 	ret = ipa_mem_setup(ipa);	/* No matching teardown required */
++	if (ret)
++		goto err_command_disable;
++	ret = ipa_stage_done(dev, 23, "mem_setup");
+ 	if (ret)
+ 		goto err_command_disable;
+ 
+ 	ret = ipa_table_setup(ipa);	/* No matching teardown required */
++	if (ret)
++		goto err_command_disable;
++	ret = ipa_stage_done(dev, 24, "table_setup");
+ 	if (ret)
+ 		goto err_command_disable;
+ 
+@@ -142,6 +191,9 @@ int ipa_setup(struct ipa *ipa)
+ 	 */
+ 	exception_endpoint = ipa->name_map[IPA_ENDPOINT_AP_LAN_RX];
+ 	ret = ipa_endpoint_enable_one(exception_endpoint);
++	if (ret)
++		goto err_command_disable;
++	ret = ipa_stage_done(dev, 25, "lan rx endpoint");
+ 	if (ret)
+ 		goto err_command_disable;
+ 
+@@ -151,6 +203,9 @@ int ipa_setup(struct ipa *ipa)
+ 	ret = ipa_qmi_setup(ipa);
+ 	if (ret)
+ 		goto err_default_route_clear;
++	ret = ipa_stage_done(dev, 26, "qmi");
++	if (ret)
++		goto err_qmi_teardown;
+ 
+ 	ipa->setup_complete = true;
+ 
+@@ -158,6 +213,8 @@ int ipa_setup(struct ipa *ipa)
+ 
+ 	return 0;
+ 
++err_qmi_teardown:
++	ipa_qmi_teardown(ipa);
+ err_default_route_clear:
+ 	ipa_endpoint_default_route_clear(ipa);
+ 	ipa_endpoint_disable_one(exception_endpoint);
+@@ -166,6 +223,7 @@ int ipa_setup(struct ipa *ipa)
+ err_endpoint_teardown:
+ 	ipa_endpoint_teardown(ipa);
+ 	gsi_teardown(&ipa->gsi);
++err_gsi_teardown:
+ 
+ 	return ret;
+ }
+@@ -492,16 +550,52 @@ static void ipa_hardware_dcd_deconfig(struct ipa *ipa)
+  * @ipa:	IPA pointer
+  * @data:	IPA configuration data
+  */
+-static void ipa_hardware_config(struct ipa *ipa, const struct ipa_data *data)
++static int ipa_hardware_config(struct ipa *ipa, const struct ipa_data *data)
+ {
++	struct device *dev = ipa->dev;
++	int ret;
++
+ 	ipa_hardware_config_bcr(ipa, data);
++	ret = ipa_stage_done(dev, 101, "hw/bcr");
++	if (ret)
++		return ret;
++
+ 	ipa_hardware_config_tx(ipa);
++	ret = ipa_stage_done(dev, 102, "hw/tx");
++	if (ret)
++		return ret;
++
+ 	ipa_hardware_config_clkon(ipa);
+-	ipa_hardware_config_comp(ipa);
++	ret = ipa_stage_done(dev, 103, "hw/clkon");
++	if (ret)
++		return ret;
++
++	if (ipa_skip_comp) {
++		dev_info(dev, "hw/comp skipped (skip_comp=1)\n");
++	} else {
++		ipa_hardware_config_comp(ipa);
++		ret = ipa_stage_done(dev, 104, "hw/comp");
++		if (ret)
++			return ret;
++	}
++
+ 	ipa_hardware_config_qsb(ipa, data);
++	ret = ipa_stage_done(dev, 105, "hw/qsb");
++	if (ret)
++		return ret;
++
+ 	ipa_hardware_config_timing(ipa);
++	ret = ipa_stage_done(dev, 106, "hw/timing");
++	if (ret)
++		return ret;
++
+ 	ipa_hardware_config_hashing(ipa);
++	ret = ipa_stage_done(dev, 107, "hw/hashing");
++	if (ret)
++		return ret;
++
+ 	ipa_hardware_dcd_config(ipa);
++	return ipa_stage_done(dev, 108, "hw/dcd");
+ }
+ 
+ /**
+@@ -525,23 +619,38 @@ static void ipa_hardware_deconfig(struct ipa *ipa)
+  */
+ static int ipa_config(struct ipa *ipa, const struct ipa_data *data)
+ {
++	struct device *dev = ipa->dev;
+ 	int ret;
+ 
+-	ipa_hardware_config(ipa, data);
++	ret = ipa_hardware_config(ipa, data);
++	if (ret)
++		goto err_hardware_deconfig;
+ 
+ 	ret = ipa_mem_config(ipa);
+ 	if (ret)
+ 		goto err_hardware_deconfig;
++	ret = ipa_stage_done(dev, 11, "memcfg");
++	if (ret)
++		goto err_mem_deconfig;
+ 
+ 	ret = ipa_interrupt_config(ipa);
+ 	if (ret)
+ 		goto err_mem_deconfig;
++	ret = ipa_stage_done(dev, 12, "irqcfg");
++	if (ret)
++		goto err_interrupt_deconfig;
+ 
+ 	ipa_uc_config(ipa);
++	ret = ipa_stage_done(dev, 13, "uccfg");
++	if (ret)
++		goto err_uc_deconfig;
+ 
+ 	ret = ipa_endpoint_config(ipa);
+ 	if (ret)
+ 		goto err_uc_deconfig;
++	ret = ipa_stage_done(dev, 14, "endpcfg");
++	if (ret)
++		goto err_endpoint_deconfig;
+ 
+ 	ipa_table_config(ipa);		/* No deconfig required */
+ 
+@@ -551,6 +660,9 @@ static int ipa_config(struct ipa *ipa, const struct ipa_data *data)
+ 		goto err_endpoint_deconfig;
+ 
+ 	ret = ipa_modem_config(ipa);
++	if (ret)
++		goto err_endpoint_deconfig;
++	ret = ipa_stage_done(dev, 15, "tablecfg");
+ 	if (ret)
+ 		goto err_endpoint_deconfig;
+ 
+@@ -560,6 +672,7 @@ static int ipa_config(struct ipa *ipa, const struct ipa_data *data)
+ 	ipa_endpoint_deconfig(ipa);
+ err_uc_deconfig:
+ 	ipa_uc_deconfig(ipa);
++err_interrupt_deconfig:
+ 	ipa_interrupt_deconfig(ipa);
+ err_mem_deconfig:
+ 	ipa_mem_deconfig(ipa);
+@@ -656,6 +769,13 @@ static const struct of_device_id ipa_match[] = {
+ 		.compatible	= "qcom,sdx55-ipa",
+ 		.data		= &ipa_data_v4_5,
+ 	},
++	{
++		/* SM8250 (kona) is IPA v4.5 as well; the register layout and the
++		 * memory partitioning match SDX55, so the same data table is used.
++		 */
++		.compatible	= "qcom,sm8250-ipa",
++		.data		= &ipa_data_v4_5,
++	},
+ 	{
+ 		.compatible	= "qcom,sm6350-ipa",
+ 		.data		= &ipa_data_v4_7,
+@@ -794,6 +914,7 @@ static int ipa_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+ 	struct ipa_interrupt *interrupt;
++	const struct ipa_gsi_endpoint_data *endpoint_data;
+ 	enum ipa_firmware_loader loader;
+ 	const struct ipa_data *data;
+ 	struct ipa_power *power;
+@@ -827,6 +948,21 @@ static int ipa_probe(struct platform_device *pdev)
+ 	if (IS_ERR(interrupt))
+ 		return PTR_ERR(interrupt);
+ 
++	if (ipa_mask_irq) {
++		int irq;
++
++		irq = platform_get_irq_byname(pdev, "ipa");
++		if (irq > 0) {
++			disable_irq_nosync(irq);
++			dev_info(dev, "masked ipa irq %d\n", irq);
++		}
++		irq = platform_get_irq_byname(pdev, "gsi");
++		if (irq > 0) {
++			disable_irq_nosync(irq);
++			dev_info(dev, "masked gsi irq %d\n", irq);
++		}
++	}
++
+ 	/* The clock and interconnects might not be ready when we're probed,
+ 	 * so this might return -EPROBE_DEFER.
+ 	 */
+@@ -854,39 +990,126 @@ static int ipa_probe(struct platform_device *pdev)
+ 	ret = ipa_reg_init(ipa, pdev);
+ 	if (ret)
+ 		goto err_kfree_ipa;
++	ret = ipa_stage_done(dev, 1, "reg");
++	if (ret)
++		goto err_reg_exit;
+ 
+ 	ret = ipa_mem_init(ipa, pdev, data->mem_data);
+ 	if (ret)
+ 		goto err_reg_exit;
++	ret = ipa_stage_done(dev, 2, "mem");
++	if (ret)
++		goto err_mem_exit;
+ 
+ 	ret = ipa_cmd_init(ipa);
+ 	if (ret)
+ 		goto err_mem_exit;
++	ret = ipa_stage_done(dev, 3, "cmd");
++	if (ret)
++		goto err_mem_exit;
++
++	endpoint_data = data->endpoint_data;
++	if (ipa_cmd_chan >= 0) {
++		struct ipa_gsi_endpoint_data *copy;
++		u32 count = data->endpoint_count;
++		u32 i;
++
++		copy = devm_kmemdup(dev, endpoint_data,
++				    count * sizeof(*copy), GFP_KERNEL);
++		if (!copy) {
++			ret = -ENOMEM;
++			goto err_mem_exit;
++		}
++		for (i = 0; i < count; i++) {
++			/* i is the endpoint *name* here: the array is indexed
++			 * by enum ipa_endpoint_name, not by endpoint_id.
++			 */
++			if (i != IPA_ENDPOINT_AP_COMMAND_TX)
++				continue;
++			if (copy[i].ee_id != GSI_EE_AP)
++				continue;
++			dev_info(dev, "cmd channel %u -> %d (module param)\n",
++				 copy[i].channel_id, ipa_cmd_chan);
++			copy[i].channel_id = ipa_cmd_chan;
++		}
++		endpoint_data = copy;
++	}
+ 
+ 	ret = gsi_init(&ipa->gsi, pdev, ipa->version, data->endpoint_count,
+-		       data->endpoint_data);
++		       endpoint_data);
+ 	if (ret)
+ 		goto err_mem_exit;
++	ret = ipa_stage_done(dev, 4, "gsi");
++	if (ret)
++		goto err_gsi_exit;
+ 
+ 	/* Result is a non-zero mask of endpoints that support filtering */
+-	ret = ipa_endpoint_init(ipa, data->endpoint_count, data->endpoint_data);
++	ret = ipa_endpoint_init(ipa, data->endpoint_count, endpoint_data);
+ 	if (ret)
+ 		goto err_gsi_exit;
++	ret = ipa_stage_done(dev, 5, "endpoint");
++	if (ret)
++		goto err_endpoint_exit;
+ 
+ 	ret = ipa_table_init(ipa);
+ 	if (ret)
+ 		goto err_endpoint_exit;
++	ret = ipa_stage_done(dev, 6, "table");
++	if (ret)
++		goto err_table_exit;
+ 
+ 	ret = ipa_smp2p_init(ipa, pdev, loader == IPA_LOADER_MODEM);
+ 	if (ret)
+ 		goto err_table_exit;
++	ret = ipa_stage_done(dev, 7, "smp2p");
++	if (ret)
++		goto err_smp2p_exit;
+ 
+ 	/* Power needs to be active for config and setup */
+ 	ret = pm_runtime_get_sync(dev);
+ 	if (WARN_ON(ret < 0))
+ 		goto err_power_put;
++	ret = ipa_stage_done(dev, 8, "power");
++	if (ret)
++		goto err_power_put;
++
++	/* On kona the bootloader does not load the GSI firmware, and the IPA
++	 * block stays held in reset until TrustZone authenticates it.  The
++	 * first register access in ipa_config() then hangs the interconnect
++	 * (observed on lmi: stage 8 ok, then the whole system stops).
++	 * sdm845/sdx55 have the firmware loaded by the bootloader, so keep
++	 * the original order for them and only load early for sm8250.
++	 */
++	if (loader == IPA_LOADER_SELF &&
++	    of_device_is_compatible(dev->of_node, "qcom,sm8250-ipa")) {
++		ret = ipa_firmware_load(dev);
++		if (ret)
++			goto err_power_put;
++		loader = IPA_LOADER_SKIP;	/* already loaded */
++		ret = ipa_stage_done(dev, 9, "firmware");
++		if (ret)
++			goto err_power_put;
++	}
++
++	if (ipa_touch) {
++		const struct reg *r = ipa_reg(ipa, COMP_CFG);
++
++		dev_info(dev, "touch: GSI_VERSION=0x%08x\n",
++			 ioread32(ipa->gsi.virt));
++		dev_info(dev, "touch: IPA_VERSION=0x%08x\n",
++			 ioread32(ipa->reg_virt));
++		dev_info(dev, "touch: COMP_CFG offset=0x%x\n",
++			 r ? reg_offset(r) : 0xdead);
++		dev_info(dev, "touch: COMP_CFG=0x%08x\n",
++			 ioread32(ipa->reg_virt + reg_offset(r)));
++		dev_info(dev, "touch: done (read only)\n");
++		goto err_power_put;
++	}
+ 
+ 	ret = ipa_config(ipa, data);
++	if (ret)
++		goto err_power_put;
++	ret = ipa_stage_done(dev, 20, "config");
+ 	if (ret)
+ 		goto err_power_put;
+ 
+@@ -917,7 +1140,13 @@ static int ipa_probe(struct platform_device *pdev)
+ err_deconfig:
+ 	ipa_deconfig(ipa);
+ err_power_put:
+-	pm_runtime_put_noidle(dev);
++	/* Force the IPA back down: leaving it powered with the GSI firmware
++	 * running but no driver attached lets it DMA into unmapped memory,
++	 * which turns into an SMMU fault storm that wedges the whole SoC
++	 * (observed on lmi as a black screen a minute after a failed probe).
++	 */
++	pm_runtime_put_sync_suspend(dev);
++err_smp2p_exit:
+ 	ipa_smp2p_exit(ipa);
+ err_table_exit:
+ 	ipa_table_exit(ipa);
+@@ -930,6 +1159,10 @@ static int ipa_probe(struct platform_device *pdev)
+ err_reg_exit:
+ 	ipa_reg_exit(ipa);
+ err_kfree_ipa:
++	/* Clear drvdata: ipa_remove() reads it back, and after a failed probe
++	 * it would otherwise point at freed memory and hang rmmod.
++	 */
++	dev_set_drvdata(dev, NULL);
+ 	kfree(ipa);
+ err_power_exit:
+ 	ipa_power_exit(power);
+@@ -948,6 +1181,8 @@ static void ipa_remove(struct platform_device *pdev)
+ 	int ret;
+ 
+ 	ipa = dev_get_drvdata(&pdev->dev);
++	if (!ipa)
++		return;
+ 	dev = ipa->dev;
+ 	WARN_ON(dev != &pdev->dev);
+ 
+diff --git a/drivers/net/ipa/ipa_mem.c b/drivers/net/ipa/ipa_mem.c
+index 078d32a18dbf..eb7f16ee6519 100644
+--- a/drivers/net/ipa/ipa_mem.c
++++ b/drivers/net/ipa/ipa_mem.c
+@@ -4,8 +4,10 @@
+  * Copyright (C) 2019-2024 Linaro Ltd.
+  */
+ 
++#include <linux/delay.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/io.h>
++#include <linux/moduleparam.h>
+ #include <linux/iommu.h>
+ #include <linux/of_address.h>
+ #include <linux/platform_device.h>
+@@ -24,6 +26,16 @@
+ /* "Canary" value placed between memory regions to detect overflow */
+ #define IPA_MEM_CANARY_VAL		cpu_to_le32(0xdeadbeef)
+ 
++/* Debug aid: after the memory-setup transaction times out, re-ring the
++ * command channel doorbell the way the downstream driver does -- write the
++ * write-pointer MSB first, then the LSB -- and report whether the channel's
++ * write pointer moved.  Enabled with "insmod ipa.ko redoorbell=1".
++ */
++static bool ipa_redoorbell;
++module_param_named(redoorbell, ipa_redoorbell, bool, 0444);
++MODULE_PARM_DESC(redoorbell,
++		 "Re-ring the command channel doorbell (MSB then LSB) on timeout");
++
+ /* SMEM host id representing the modem. */
+ #define QCOM_SMEM_HOST_MODEM	1
+ 
+@@ -84,6 +96,8 @@ int ipa_mem_setup(struct ipa *ipa)
+ 	u32 offset;
+ 	u16 size;
+ 	u32 val;
++	u32 i;
++	int ret;
+ 
+ 	/* Get a transaction to define the header memory region and to zero
+ 	 * the processing context and modem memory regions.
+@@ -111,7 +125,267 @@ int ipa_mem_setup(struct ipa *ipa)
+ 	ipa_mem_zero_region_add(trans, IPA_MEM_AP_PROC_CTX);
+ 	ipa_mem_zero_region_add(trans, IPA_MEM_MODEM);
+ 
+-	gsi_trans_commit_wait(trans);
++	/* Diagnostic: poison the start of the processing context region,
++	 * which the commands above will zero.  If the transaction times out
++	 * we can then tell whether the IPA executed any command at all: a
++	 * region that is no longer poisoned means the IPA ran the command
++	 * and only the completion is missing.
++	 */
++	mem = ipa_mem_find(ipa, IPA_MEM_MODEM_PROC_CTX);
++	if (mem) {
++		u32 *poison = ipa->mem_virt + ipa->mem_offset + mem->offset;
++		u32 count = min_t(u32, mem->size / 4, 8);
++
++		for (i = 0; i < count; i++)
++			poison[i] = 0xdeadbeef;
++		wmb();
++	}
++
++	/* Snapshot the IPA interrupt status before handing anything to the
++	 * hardware, so we can tell whether the bits seen on timeout are new
++	 * or were already set when we got here.
++	 */
++	reg = ipa_reg(ipa, IPA_IRQ_STTS);
++	dev_info(ipa->dev, "IPA_IRQ_STTS before commit=0x%08x\n",
++		 ioread32(ipa->reg_virt + reg_offset(reg)));
++
++	ret = gsi_trans_commit_wait(trans);
++	if (!ret) {
++		/* Success path: the commands ran, so the poison must be gone
++		 * and the modem header must hold what hdr_init_local wrote.
++		 * This is the proof that the TREs reached IPA pipe 7 rather
++		 * than some other pipe that merely accepted the doorbell.
++		 */
++		mem = ipa_mem_find(ipa, IPA_MEM_MODEM_HEADER);
++		if (mem) {
++			u32 *hdr = ipa->mem_virt + ipa->mem_offset + mem->offset;
++
++			dev_info(ipa->dev,
++				 "modem hdr after commit: %08x %08x %08x %08x %08x %08x\n",
++				 hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5]);
++		}
++		mem = ipa_mem_find(ipa, IPA_MEM_MODEM_PROC_CTX);
++		if (mem) {
++			u32 *poison = ipa->mem_virt + ipa->mem_offset +
++				      mem->offset;
++
++			dev_info(ipa->dev,
++				 "proc_ctx after commit: %08x %08x %08x %08x\n",
++				 poison[0], poison[1], poison[2], poison[3]);
++		}
++	}
++	if (ret) {
++		reg = ipa_reg(ipa, IPA_IRQ_STTS);
++		dev_info(ipa->dev, "IPA_IRQ_STTS=0x%08x\n",
++			 ioread32(ipa->reg_virt + reg_offset(reg)));
++		/* Did the first command (hdr_init_local, which initialises the
++		 * modem header region) run?  If so IPA executed at least one
++		 * command and only the completion is missing.
++		 */
++		mem = ipa_mem_find(ipa, IPA_MEM_MODEM_HEADER);
++		if (mem) {
++			u32 *hdr = ipa->mem_virt + ipa->mem_offset + mem->offset;
++
++			dev_info(ipa->dev,
++				 "modem hdr: %08x %08x %08x %08x %08x %08x\n",
++				 hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5]);
++		}
++		mem = ipa_mem_find(ipa, IPA_MEM_MODEM_PROC_CTX);
++		if (mem) {
++			u32 *poison = ipa->mem_virt + ipa->mem_offset +
++				      mem->offset;
++
++			dev_info(ipa->dev,
++				 "proc_ctx after timeout: %08x %08x %08x %08x\n",
++				 poison[0], poison[1], poison[2], poison[3]);
++		}
++
++		/* The IPA debug-register block holds the per-endpoint GSI
++		 * interface configuration.  The downstream driver programs
++		 * it only for emulation builds: on a real device the TZ does
++		 * it before the AP boots.  If the TZ skipped it (because the
++		 * IPA firmware was loaded by the AP this time, say), every
++		 * endpoint's GSI FIFO would look empty and the IPA would
++		 * never accept a command from GSI.
++		 */
++		for (i = 0; i < 9; i++)
++			dev_info(ipa->dev,
++				 "ep%u GSI_CFG_TLV=0x%08x AOS=0x%08x CFG1=0x%08x\n",
++				 i,
++				 ioread32(ipa->reg_virt + 0x2924 + 4 * i),
++				 ioread32(ipa->reg_virt + 0x29a8 + 4 * i),
++				 ioread32(ipa->reg_virt + 0x2794 + 4 * i));
++
++		/* The virtual-channel-to-pipe table on kona maps GSI channel 9
++		 * to pipe 24 rather than to the command endpoint (7).  If the
++		 * hardware really delivers the TREs to pipe 24, that endpoint's
++		 * GSI interface is the one that has to be configured.
++		 */
++		dev_info(ipa->dev,
++			 "ep24 TLV=%08x AOS=%08x CFG1=%08x ep25 TLV=%08x AOS=%08x\n",
++			 ioread32(ipa->reg_virt + 0x2924 + 4 * 24),
++			 ioread32(ipa->reg_virt + 0x29a8 + 4 * 24),
++			 ioread32(ipa->reg_virt + 0x2794 + 4 * 24),
++			 ioread32(ipa->reg_virt + 0x2924 + 4 * 25),
++			 ioread32(ipa->reg_virt + 0x29a8 + 4 * 25));
++
++		dev_info(ipa->dev,
++			 "ep7 CFG=%08x HDR=%08x MODE=%08x AGGR=%08x STATUS=%08x\n",
++			 ioread32(ipa->reg_virt +
++				  reg_n_offset(ipa_reg(ipa, ENDP_INIT_CFG), 7)),
++			 ioread32(ipa->reg_virt +
++				  reg_n_offset(ipa_reg(ipa, ENDP_INIT_HDR), 7)),
++			 ioread32(ipa->reg_virt +
++				  reg_n_offset(ipa_reg(ipa, ENDP_INIT_MODE), 7)),
++			 ioread32(ipa->reg_virt +
++				  reg_n_offset(ipa_reg(ipa, ENDP_INIT_AGGR), 7)),
++			 ioread32(ipa->reg_virt +
++				  reg_n_offset(ipa_reg(ipa, ENDP_STATUS), 7)));
++
++		/* GSI side: did the channel consume any TRE, and is the
++		 * virtual-channel-to-pipe mapping present?
++		 */
++		{
++			void __iomem *g = ipa->gsi.virt;
++			struct ipa_endpoint *cmd_ep =
++				ipa->name_map[IPA_ENDPOINT_AP_COMMAND_TX];
++			u32 ch = cmd_ep ? cmd_ep->channel_id : 9;
++			struct gsi_channel *chan = &ipa->gsi.channel[ch];
++			u32 db;
++
++			dev_info(ipa->dev,
++				 "gsi ch%u c0=%08x len=%08x base=%08x/%08x\n",
++				 ch,
++				 ioread32(g + 0xf000 + 0x80 * ch),
++				 ioread32(g + 0xf004 + 0x80 * ch),
++				 ioread32(g + 0xf008 + 0x80 * ch),
++				 ioread32(g + 0xf00c + 0x80 * ch));
++			dev_info(ipa->dev,
++				 "gsi ch%u rp=%08x/%08x wp=%08x/%08x qos=%08x\n",
++				 ch,
++				 ioread32(g + 0xf010 + 0x80 * ch),
++				 ioread32(g + 0xf014 + 0x80 * ch),
++				 ioread32(g + 0xf018 + 0x80 * ch),
++				 ioread32(g + 0xf01c + 0x80 * ch),
++				 ioread32(g + 0xf05c + 0x80 * ch));
++			dev_info(ipa->dev,
++				 "gsi ev0 c0=%08x len=%08x rp=%08x wp=%08x/%08x modt=%08x\n",
++				 ioread32(g + 0x10000),
++				 ioread32(g + 0x10004),
++				 ioread32(g + 0x10010),
++				 ioread32(g + 0x10018),
++				 ioread32(g + 0x1001c),
++				 ioread32(g + 0x10020));
++			dev_info(ipa->dev,
++				 "gsi ch%u db0=%08x db1=%08x  ch10 db0=%08x\n",
++				 ch,
++				 ioread32(g + 0x11000 + 8 * ch),
++				 ioread32(g + 0x11004 + 8 * ch),
++				 ioread32(g + 0x11000 + 8 * 10));
++			dev_info(ipa->dev,
++				 "gsi status=%08x errlog=%08x irq=%08x intset=%08x\n",
++				 ioread32(g + 0x12000), ioread32(g + 0x12200),
++				 ioread32(g + 0x12118), ioread32(g + 0x12180));
++			/* The per-EE interrupt trees.  A channel that the read
++			 * engine refuses to serve normally leaves a trace in
++			 * one of these even when ERROR_LOG stays clear.
++			 */
++			dev_info(ipa->dev,
++				 "gsi type_irq=%08x src_ch=%08x src_ev=%08x ieob=%08x\n",
++				 ioread32(g + 0x12080), ioread32(g + 0x12090),
++				 ioread32(g + 0x12094), ioread32(g + 0x120b0));
++			dev_info(ipa->dev,
++				 "gsi glob=%08x glob_en=%08x gsi_en=%08x msk=%08x/%08x\n",
++				 ioread32(g + 0x12100), ioread32(g + 0x12108),
++				 ioread32(g + 0x12120), ioread32(g + 0x12088),
++				 ioread32(g + 0x1208c));
++			dev_info(ipa->dev,
++				 "gsi periph=%08x/%08x iram=%08x %08x %08x %08x %08x\n",
++				 ioread32(g + 0x18), ioread32(g + 0x1c),
++				 ioread32(g + 0x400), ioread32(g + 0x404),
++				 ioread32(g + 0x408), ioread32(g + 0x418),
++				 ioread32(g + 0x444));
++			/* The GSI instruction RAM holds the microcode the read
++			 * engine runs.  It is loaded by the bootloader/TZ along
++			 * with the IPA firmware.  If it reads back as zero the
++			 * read engine has nothing to execute, which would
++			 * explain a channel that takes doorbells but never
++			 * fetches a TRE, without raising any error.
++			 * v2.5 window: 0x1b000 + 4*n, 8192 words.
++			 */
++			{
++				u32 nz = 0;
++				u32 j;
++
++				for (j = 0; j < 256; j++)
++					if (ioread32(g + 0x1b000 + 4 * j))
++						nz++;
++				dev_info(ipa->dev,
++					 "gsi iram[0..7]=%08x %08x %08x %08x %08x %08x %08x %08x\n",
++					 ioread32(g + 0x1b000),
++					 ioread32(g + 0x1b004),
++					 ioread32(g + 0x1b008),
++					 ioread32(g + 0x1b00c),
++					 ioread32(g + 0x1b010),
++					 ioread32(g + 0x1b014),
++					 ioread32(g + 0x1b018),
++					 ioread32(g + 0x1b01c));
++				dev_info(ipa->dev,
++					 "gsi iram nonzero=%u/256 ptr@1=%08x ptr@5=%08x ptr@12=%08x ptr@17=%08x\n",
++					 nz,
++					 ioread32(g + 0x1b000 + 4 * 1),
++					 ioread32(g + 0x1b000 + 4 * 5),
++					 ioread32(g + 0x1b000 + 4 * 12),
++					 ioread32(g + 0x1b000 + 4 * 17));
++			}
++			dev_info(ipa->dev, "ipa gsi_if=%08x cons=%08x\n",
++				 ioread32(ipa->reg_virt + 0xc0),
++				 ioread32(ipa->reg_virt + 0xc8));
++			/* The event ring write pointer says the hardware has
++			 * produced events.  Look at what it actually wrote.
++			 */
++			{
++				struct gsi_evt_ring *er = &ipa->gsi.evt_ring[0];
++				u32 *p = er->ring.virt;
++
++				dev_info(ipa->dev,
++					 "ev0 sw: addr=%08x count=%u idx=%u ch=%pK\n",
++					 lower_32_bits(er->ring.addr),
++					 er->ring.count, er->ring.index,
++					 er->channel);
++				if (p)
++					dev_info(ipa->dev,
++						 "ev0 d0=%08x %08x %08x %08x d1=%08x %08x %08x %08x\n",
++						 p[0], p[1], p[2], p[3],
++						 p[4], p[5], p[6], p[7]);
++			}
++
++			if (!ipa_redoorbell)
++				return ret;
++
++			/* Ring the doorbell again, MSB first then LSB, the way
++			 * the downstream driver does it, and see whether the
++			 * channel's write pointer moves.
++			 */
++			/* GSI ring elements (TREs) are 16 bytes each */
++			db = lower_32_bits(chan->tre_ring.addr) +
++			     (chan->tre_ring.index % chan->tre_ring.count) * 16;
++
++			dev_info(ipa->dev, "re-ring doorbell with %08x\n", db);
++			iowrite32(0, g + 0x11004 + 8 * ch);
++			iowrite32(db, g + 0x11000 + 8 * ch);
++			mdelay(20);
++
++			dev_info(ipa->dev,
++				 "after re-ring: db0=%08x wp=%08x/%08x rp=%08x\n",
++				 ioread32(g + 0x11000 + 8 * ch),
++				 ioread32(g + 0xf018 + 0x80 * ch),
++				 ioread32(g + 0xf01c + 0x80 * ch),
++				 ioread32(g + 0xf010 + 0x80 * ch));
++		}
++
++		return ret;
++	}
+ 
+ 	/* Tell the hardware where the processing context area is located */
+ 	mem = ipa_mem_find(ipa, IPA_MEM_MODEM_PROC_CTX);
+@@ -431,9 +705,7 @@ int ipa_mem_zero_modem(struct ipa *ipa)
+ 	ipa_mem_zero_region_add(trans, IPA_MEM_MODEM_PROC_CTX);
+ 	ipa_mem_zero_region_add(trans, IPA_MEM_MODEM);
+ 
+-	gsi_trans_commit_wait(trans);
+-
+-	return 0;
++	return gsi_trans_commit_wait(trans);
+ }
+ 
+ /**
+@@ -637,7 +909,19 @@ int ipa_mem_init(struct ipa *ipa, struct platform_device *pdev,
+ 	if (!ipa_table_mem_valid(ipa, true))
+ 		return -EINVAL;
+ 
+-	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
++	/* The GSI rings must live below 4 GiB: the channel and event ring
++	 * write pointers are handed to the hardware through a pair of doorbell
++	 * registers (DOORBELL_0 carries the low 32 bits, DOORBELL_1 the high
++	 * 32 bits), and this driver only programs DOORBELL_0.  With a 64-bit
++	 * mask the IOVA allocator hands out addresses near the top of the
++	 * SMMU's 40-bit space, the hardware then looks for the ring at
++	 * "0x0_<low 32 bits>" and never consumes a single TRE (observed on
++	 * sm8250/kona: IPA command transactions time out with the channel in
++	 * STARTED state and an empty GSI error log).  A 32-bit mask keeps the
++	 * IOVAs low; with an IOMMU this costs nothing, the SMMU still maps them
++	 * to any physical page.
++	 */
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+ 	if (ret) {
+ 		dev_err(dev, "error %d setting DMA mask\n", ret);
+ 		return ret;
+diff --git a/drivers/net/ipa/ipa_qmi.c b/drivers/net/ipa/ipa_qmi.c
+index d771f3a71f94..d62dff6e41ae 100644
+--- a/drivers/net/ipa/ipa_qmi.c
++++ b/drivers/net/ipa/ipa_qmi.c
+@@ -185,6 +185,9 @@ static void ipa_server_indication_register(struct qmi_handle *qmi,
+ 	ipa_qmi = container_of(qmi, struct ipa_qmi, server_handle);
+ 	ipa = container_of(ipa_qmi, struct ipa, qmi);
+ 
++	dev_info(ipa->dev, "ipa qmi: INDICATION_REGISTER from %u:%u\n",
++		 sq->sq_node, sq->sq_port);
++
+ 	rsp.rsp.result = QMI_RESULT_SUCCESS_V01;
+ 	rsp.rsp.error = QMI_ERR_NONE_V01;
+ 
+@@ -214,6 +217,9 @@ static void ipa_server_driver_init_complete(struct qmi_handle *qmi,
+ 	ipa_qmi = container_of(qmi, struct ipa_qmi, server_handle);
+ 	ipa = container_of(ipa_qmi, struct ipa, qmi);
+ 
++	dev_info(ipa->dev, "ipa qmi: DRIVER_INIT_COMPLETE from %u:%u\n",
++		 sq->sq_node, sq->sq_port);
++
+ 	rsp.rsp.result = QMI_RESULT_SUCCESS_V01;
+ 	rsp.rsp.error = QMI_ERR_NONE_V01;
+ 
+@@ -397,17 +403,105 @@ init_modem_driver_req(struct ipa_qmi *ipa_qmi)
+ 	return &req;
+ }
+ 
+-/* Send an INIT_DRIVER request to the modem, and wait for it to complete. */
++
++/* Debug aid: replay the exact INIT_DRIVER bytes that qmi_send_request()
++ * produces through a plain kernel AF_QIPCRTR socket, and log whatever comes
++ * back.  This separates "the kernel cannot talk to the modem's IPA port" from
++ * "qmi_interface drops the reply", which look identical from the driver.
++ */
++static const u8 ipa_qmi_raw_init_driver[] = {
++	0x00, 0x18, 0x00, 0x21, 0x00, 0x97, 0x00, 0x10, 0x04, 0x00, 0x03, 0x00,
++	0x00, 0x00, 0x11, 0x08, 0x00, 0x88, 0x06, 0x00, 0x00, 0xc7, 0x08, 0x00,
++	0x00, 0x12, 0x08, 0x00, 0x08, 0x05, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00,
++	0x13, 0x08, 0x00, 0x08, 0x06, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x14,
++	0x04, 0x00, 0x08, 0x03, 0x00, 0x00, 0x15, 0x04, 0x00, 0x08, 0x04, 0x00,
++	0x00, 0x16, 0x08, 0x00, 0xe8, 0x2f, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00,
++	0x17, 0x04, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x18, 0x01, 0x00, 0x00, 0x19,
++	0x08, 0x00, 0xd0, 0x0a, 0x00, 0x00, 0xef, 0x15, 0x00, 0x00, 0x1b, 0x08,
++	0x00, 0x88, 0x04, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x1c, 0x08, 0x00,
++	0x88, 0x05, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x1d, 0x04, 0x00, 0x88,
++	0x02, 0x00, 0x00, 0x1e, 0x04, 0x00, 0x88, 0x03, 0x00, 0x00, 0x1f, 0x04,
++	0x00, 0x10, 0x25, 0x00, 0x00, 0x20, 0x04, 0x00, 0x30, 0x00, 0x00, 0x00,
++	0x21, 0x04, 0x00, 0xc0, 0x2f, 0x00, 0x00, 0x22, 0x04, 0x00, 0x20, 0x00,
++	0x00, 0x00,
++};
++
++static int ipa_raw_test;
++module_param_named(raw_test, ipa_raw_test, int, 0444);
++MODULE_PARM_DESC(raw_test, "Send a raw INIT_DRIVER from a kernel socket (debug)");
++
++static void ipa_qmi_raw_test(struct ipa *ipa)
++{
++	struct sockaddr_qrtr sq = { .sq_family = AF_QIPCRTR };
++	struct msghdr msg = { };
++	struct socket *sock;
++	struct kvec iv;
++	u8 buf[512];
++	ssize_t n;
++	int ret;
++	int i;
++
++	sq.sq_node = 3;
++	sq.sq_port = 0x12;
++
++	ret = sock_create_kern(&init_net, AF_QIPCRTR, SOCK_DGRAM, 0, &sock);
++	if (ret) {
++		dev_info(ipa->dev, "raw test: socket %d\n", ret);
++		return;
++	}
++
++	iv.iov_base = (void *)ipa_qmi_raw_init_driver;
++	iv.iov_len = sizeof(ipa_qmi_raw_init_driver);
++	msg.msg_name = &sq;
++	msg.msg_namelen = sizeof(sq);
++	ret = kernel_sendmsg(sock, &msg, &iv, 1, iv.iov_len);
++	dev_info(ipa->dev, "raw test: send=%d\n", ret);
++
++	for (i = 0; i < 40; i++) {
++		memset(&msg, 0, sizeof(msg));
++		msg.msg_name = &sq;
++		msg.msg_namelen = sizeof(sq);
++		iv.iov_base = buf;
++		iv.iov_len = sizeof(buf);
++		n = kernel_recvmsg(sock, &msg, &iv, 1, sizeof(buf),
++				   MSG_DONTWAIT);
++		if (n > 0) {
++			dev_info(ipa->dev,
++				 "raw test: recv=%zd from %u:%u type=%02x msg=%02x%02x %*phN\n",
++				 n, sq.sq_node, sq.sq_port, buf[0],
++				 buf[4], buf[5], (int)min_t(ssize_t, n, 16),
++				 buf);
++			break;
++		}
++		msleep(50);
++	}
++	if (i == 40)
++		dev_info(ipa->dev, "raw test: no reply\n");
++
++	sock_release(sock);
++}
++
++/* Send an INIT_DRIVER request to the modem, and wait for it to complete.
++ *
++ * The modem announces QRTR service 0x31/instance 2 (its IPA server) as soon as
++ * IPCR comes up, but the server behind it only starts answering a good many
++ * seconds later - measured on lmi, the first attempt always timed out while a
++ * hand-built request sent a minute later was answered immediately.  mainline
++ * sends once and gives up, so retry for a while instead of losing the boot.
++ */
++#define IPA_INIT_DRIVER_TRIES	120
++#define IPA_INIT_DRIVER_WAIT	msecs_to_jiffies(5000)
++
+ static void ipa_client_init_driver_work(struct work_struct *work)
+ {
+-	unsigned long timeout = msecs_to_jiffies(QMI_INIT_DRIVER_TIMEOUT);
+ 	const struct ipa_init_modem_driver_req *req;
+ 	struct ipa_qmi *ipa_qmi;
+ 	struct qmi_handle *qmi;
+ 	struct qmi_txn txn;
+ 	struct device *dev;
+ 	struct ipa *ipa;
+-	int ret;
++	int ret = -ETIMEDOUT;
++	int tries;
+ 
+ 	ipa_qmi = container_of(work, struct ipa_qmi, init_driver_work);
+ 	qmi = &ipa_qmi->client_handle;
+@@ -415,28 +509,46 @@ static void ipa_client_init_driver_work(struct work_struct *work)
+ 	ipa = container_of(ipa_qmi, struct ipa, qmi);
+ 	dev = ipa->dev;
+ 
+-	ret = qmi_txn_init(qmi, &txn, NULL, NULL);
+-	if (ret < 0) {
+-		dev_err(dev, "error %d preparing init driver request\n", ret);
+-		return;
+-	}
++	dev_info(dev, "init driver: modem at %u:%u\n",
++		 ipa_qmi->modem_sq.sq_node, ipa_qmi->modem_sq.sq_port);
+ 
+-	/* Send the request, and if successful wait for its response */
+-	req = init_modem_driver_req(ipa_qmi);
+-	ret = qmi_send_request(qmi, &ipa_qmi->modem_sq, &txn,
+-			       IPA_QMI_INIT_DRIVER, IPA_QMI_INIT_DRIVER_REQ_SZ,
+-			       ipa_init_modem_driver_req_ei, req);
+-	if (ret)
+-		dev_err(dev, "error %d sending init driver request\n", ret);
+-	else if ((ret = qmi_txn_wait(&txn, timeout)))
+-		dev_err(dev, "error %d awaiting init driver response\n", ret);
++	for (tries = 0; tries < IPA_INIT_DRIVER_TRIES; tries++) {
++		ret = qmi_txn_init(qmi, &txn, NULL, NULL);
++		if (ret < 0) {
++			dev_err(dev, "error %d preparing init driver request\n",
++				ret);
++			return;
++		}
++
++		/* Send the request, and if successful wait for its response */
++		req = init_modem_driver_req(ipa_qmi);
++		ret = qmi_send_request(qmi, &ipa_qmi->modem_sq, &txn,
++				       IPA_QMI_INIT_DRIVER,
++				       IPA_QMI_INIT_DRIVER_REQ_SZ,
++				       ipa_init_modem_driver_req_ei, req);
++		if (ret) {
++			dev_err(dev, "error %d sending init driver request\n",
++				ret);
++			qmi_txn_cancel(&txn);
++			break;
++		}
++
++		ret = qmi_txn_wait(&txn, IPA_INIT_DRIVER_WAIT);
++		if (!ret)
++			break;
++
++		qmi_txn_cancel(&txn);
++		dev_info(dev, "init driver try %d: %d\n", tries + 1, ret);
++		msleep(3000);
++	}
+ 
+ 	if (!ret) {
++		dev_info(dev, "init driver answered after %d try(ies)\n",
++			 tries + 1);
+ 		ipa_qmi->modem_ready = true;
+ 		ipa_qmi_ready(ipa_qmi);		/* We might be ready now */
+ 	} else {
+-		/* If any error occurs we need to cancel the transaction */
+-		qmi_txn_cancel(&txn);
++		dev_err(dev, "error %d awaiting init driver response\n", ret);
+ 	}
+ }
+ 
+@@ -455,6 +567,11 @@ ipa_client_new_server(struct qmi_handle *qmi, struct qmi_service *svc)
+ 	ipa_qmi->modem_sq.sq_node = svc->node;
+ 	ipa_qmi->modem_sq.sq_port = svc->port;
+ 
++	dev_info(container_of(ipa_qmi, struct ipa, qmi)->dev,
++		 "ipa qmi: modem service svc=%u ver=%u inst=%u node=%u port=%u\n",
++		 svc->service, svc->version, svc->instance, svc->node,
++		 svc->port);
++
+ 	schedule_work(&ipa_qmi->init_driver_work);
+ 
+ 	return 0;
+@@ -506,6 +623,9 @@ int ipa_qmi_setup(struct ipa *ipa)
+ 	if (ret)
+ 		goto err_client_handle_release;
+ 
++	if (ipa_raw_test)
++		ipa_qmi_raw_test(ipa);
++
+ 	return 0;
+ 
+ err_client_handle_release:
+diff --git a/drivers/net/ipa/ipa_smp2p.c b/drivers/net/ipa/ipa_smp2p.c
+index 331c00ad02c0..21091a97c89a 100644
+--- a/drivers/net/ipa/ipa_smp2p.c
++++ b/drivers/net/ipa/ipa_smp2p.c
+@@ -6,6 +6,7 @@
+ 
+ #include <linux/interrupt.h>
+ #include <linux/notifier.h>
++#include <linux/of.h>
+ #include <linux/panic_notifier.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+@@ -228,6 +229,19 @@ ipa_smp2p_init(struct ipa *ipa, struct platform_device *pdev, bool modem_init)
+ 	u32 valid_bit;
+ 	int ret;
+ 
++	/*
++	 * The SMP2P clock handshake is an MSM-platform feature.  Platforms
++	 * flagged APQ in their DT (kona among them) do not have an "ipa"
++	 * SMP2P entry at all -- the downstream driver skips this whole block
++	 * for platform_type == APQ.  Treat a DT without smem states the same
++	 * way instead of failing the probe.
++	 */
++	if (!of_find_property(dev->of_node, "qcom,smem-state-names", NULL)) {
++		dev_info(dev, "no IPA SMP2P entry; skipping clock handshake\n");
++		ipa->smp2p = NULL;
++		return 0;
++	}
++
+ 	valid_state = qcom_smem_state_get(dev, "ipa-clock-enabled-valid",
+ 					  &valid_bit);
+ 	if (IS_ERR(valid_state))
+@@ -309,6 +323,9 @@ void ipa_smp2p_exit(struct ipa *ipa)
+ {
+ 	struct ipa_smp2p *smp2p = ipa->smp2p;
+ 
++	if (!smp2p)
++		return;
++
+ 	if (smp2p->setup_ready_irq)
+ 		ipa_smp2p_irq_exit(smp2p, smp2p->setup_ready_irq);
+ 	ipa_smp2p_panic_notifier_unregister(smp2p);
+@@ -326,6 +343,9 @@ void ipa_smp2p_irq_disable_setup(struct ipa *ipa)
+ {
+ 	struct ipa_smp2p *smp2p = ipa->smp2p;
+ 
++	if (!smp2p)
++		return;
++
+ 	if (!smp2p->setup_ready_irq)
+ 		return;
+ 
+@@ -345,6 +365,9 @@ void ipa_smp2p_notify_reset(struct ipa *ipa)
+ 	struct ipa_smp2p *smp2p = ipa->smp2p;
+ 	u32 mask;
+ 
++	if (!smp2p)
++		return;
++
+ 	if (!smp2p->notified)
+ 		return;
+ 
+diff --git a/drivers/net/ipa/ipa_table.c b/drivers/net/ipa/ipa_table.c
+index 4e4a3f8aa8e8..0fc81101b77b 100644
+--- a/drivers/net/ipa/ipa_table.c
++++ b/drivers/net/ipa/ipa_table.c
+@@ -258,9 +258,7 @@ ipa_filter_reset_table(struct ipa *ipa, bool hashed, bool ipv6, bool modem)
+ 		ipa_table_reset_add(trans, true, hashed, ipv6, endpoint_id, 1);
+ 	}
+ 
+-	gsi_trans_commit_wait(trans);
+-
+-	return 0;
++	return gsi_trans_commit_wait(trans);
+ }
+ 
+ /* Theoretically, each filter table could have more filter slots to
+@@ -321,9 +319,7 @@ static int ipa_route_reset(struct ipa *ipa, bool modem)
+ 		ipa_table_reset_add(trans, false, true, true, first, count);
+ 	}
+ 
+-	gsi_trans_commit_wait(trans);
+-
+-	return 0;
++	return gsi_trans_commit_wait(trans);
+ }
+ 
+ void ipa_table_reset(struct ipa *ipa, bool modem)
+@@ -378,9 +374,7 @@ int ipa_table_hash_flush(struct ipa *ipa)
+ 
+ 	ipa_cmd_register_write_add(trans, reg_offset(reg), val, val, false);
+ 
+-	gsi_trans_commit_wait(trans);
+-
+-	return 0;
++	return gsi_trans_commit_wait(trans);
+ }
+ 
+ static void ipa_table_init_add(struct gsi_trans *trans, bool filter, bool ipv6)
+@@ -479,9 +473,7 @@ int ipa_table_setup(struct ipa *ipa)
+ 	ipa_table_init_add(trans, true, false);
+ 	ipa_table_init_add(trans, true, true);
+ 
+-	gsi_trans_commit_wait(trans);
+-
+-	return 0;
++	return gsi_trans_commit_wait(trans);
+ }
+ 
+ /**
+diff --git a/drivers/net/ipa/reg/gsi_reg-v4.5.c b/drivers/net/ipa/reg/gsi_reg-v4.5.c
+index 01b45f79c315..b64c9cfd769d 100644
+--- a/drivers/net/ipa/reg/gsi_reg-v4.5.c
++++ b/drivers/net/ipa/reg/gsi_reg-v4.5.c
+@@ -12,7 +12,6 @@
+ 
+ REG(INTER_EE_SRC_CH_IRQ_MSK, inter_ee_src_ch_irq_msk,
+     0x0000c020 + 0x1000 * GSI_EE_AP);
+-
+ REG(INTER_EE_SRC_EV_CH_IRQ_MSK, inter_ee_src_ev_ch_irq_msk,
+     0x0000c024 + 0x1000 * GSI_EE_AP);
+ 

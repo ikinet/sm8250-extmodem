@@ -1,0 +1,62 @@
+# /etc/lmi-atd.conf - lmi-atd configuration
+#
+# Every key is optional; the defaults below are what the daemon uses when the
+# file or the key is missing.
+
+# AT port to own.  Only one process may talk to it: the kernel shares the rx
+# queue between openers, so a second reader steals responses.
+dev=/dev/wwan0at0
+
+# Control socket (JSON, one request per line).
+sock=/run/lmi-at.sock
+
+# Front-end for tools that expect a serial port (minicom, mmcli, ...).
+# tty: if set and the path exists, that real tty is used instead of a pty.
+# lmi-at-tty.service creates /dev/lmi-at-tty (dummy_hcd + acm pair) so that
+# ModemManager, which only enumerates udev ttys, can open the host side.
+tty=/dev/lmi-at-tty
+pty=/dev/lmi-at
+pty_enable=1
+
+# Requests queued behind a running command; beyond this clients get "busy".
+queue=8
+# Seconds a request may wait in the queue before it is answered with "busy".
+wait=30
+
+# Unsolicited result codes: lines with these prefixes are never part of a
+# command response, they are broadcast to subscribers and the pty.
+urc=+CMTI:
+urc=+CMT:
+urc=RING
+urc=+CREG:
+urc=+CGREG:
+urc=+CEREG:
+urc=+CGEV:
+urc=+CIEV:
+urc=NO CARRIER
+urc=^
+
+# Commands refused with ERROR without being sent.  Protects the data path:
+# a stray ATD*99# from a desktop tool would fight lmi-modemd's QMAP call.
+deny=ATD
+deny=AT+CGACT=1
+deny=AT+CGDATA
+deny=AT+CFUN=0
+deny=AT+CFUN=4
+
+# Commands this firmware answers without a final result code (it sends the
+# content line and then goes silent).  The relay waits for 0.5 s of silence
+# and synthesises the missing OK, otherwise ModemManager's AT probe gives up
+# on the port.
+nofinal=AT+CGMI
+nofinal=AT+CGMM
+nofinal=AT+CGMR
+nofinal=AT+CGSN
+nofinal=AT+GCAP
+nofinal=ATI
+
+# Run once after the port opens, in this order.
+init=AT
+init=AT+CSCS="GSM"
+init=AT+CMGF=0
+init=AT+CNMI=2,1,0,0,0

@@ -1,0 +1,145 @@
+diff --git a/drivers/bus/mhi/common.h b/drivers/bus/mhi/common.h
+index dda340aae..8c5f018b3 100644
+--- a/drivers/bus/mhi/common.h
++++ b/drivers/bus/mhi/common.h
+@@ -199,7 +199,15 @@
+ #define MHI_TRE_DATA_GET_BEI(tre)	(!!(FIELD_GET(BIT(10), MHI_TRE_GET_DWORD(tre, 1))))
+ 
+ /* RSC transfer descriptor macros */
+-#define MHI_RSCTRE_DATA_PTR(ptr, len)	cpu_to_le64(FIELD_PREP(GENMASK(64, 48), len) | ptr)
++/*
++ * The buffer length sits in bits 63:48.  Upstream spells this
++ * FIELD_PREP(GENMASK(64, 48), len), which is one past the top bit of
++ * unsigned long on arm64: GENMASK_TYPE() then evaluates
++ * type_max(t) >> (BITS_PER_TYPE(t) - 1 - h) with a negative shift, the
++ * mask folds to zero and FIELD_PREP trips its mask is zero compile-time
++ * assert.  Shift explicitly instead.
++ */
++#define MHI_RSCTRE_DATA_PTR(ptr, len)	cpu_to_le64((((u64)(len)) << 48) | 						    (u64)(ptr))
+ #define MHI_RSCTRE_DATA_DWORD0(cookie)	cpu_to_le32(cookie)
+ #define MHI_RSCTRE_DATA_DWORD1		cpu_to_le32(FIELD_PREP(GENMASK(23, 16), \
+ 							       MHI_PKT_TYPE_COALESCING))
+diff --git a/drivers/bus/mhi/host/main.c b/drivers/bus/mhi/host/main.c
+index 6c61b76a6..479d28d4e 100644
+--- a/drivers/bus/mhi/host/main.c
++++ b/drivers/bus/mhi/host/main.c
+@@ -2070,9 +2070,25 @@ int mhi_gen_tre(struct mhi_controller *mhi_cntrl, struct mhi_chan *mhi_chan,
+ 	bei = !!(mhi_chan->intmod);
+ 
+ 	mhi_tre = tre_ring->wp;
+-	mhi_tre->ptr = MHI_TRE_DATA_PTR(buf_info->p_addr);
+-	mhi_tre->dword[0] = MHI_TRE_DATA_DWORD0(info->len);
+-	mhi_tre->dword[1] = MHI_TRE_DATA_DWORD1(bei, eot, eob, chain);
++	if (mhi_chan->type == MHI_CH_TYPE_INBOUND_COALESCED) {
++		/*
++		 * RSC descriptor.  The device coalesces several packets into
++		 * one buffer and completes it with an RSC event whose ptr
++		 * is the cookie we put in dword[0] here -- the byte offset of
++		 * the buffer slot, which parse_rsc_event() maps back to
++		 * buf_info.  The buffer length moves into the top 16 bits of
++		 * ptr, so dword[0] is free for the cookie.
++		 */
++		mhi_tre->ptr = MHI_RSCTRE_DATA_PTR(buf_info->p_addr, info->len);
++		mhi_tre->dword[0] = MHI_RSCTRE_DATA_DWORD0(
++					(u32)((u8 *)buf_info -
++					      (u8 *)buf_ring->base));
++		mhi_tre->dword[1] = MHI_RSCTRE_DATA_DWORD1;
++	} else {
++		mhi_tre->ptr = MHI_TRE_DATA_PTR(buf_info->p_addr);
++		mhi_tre->dword[0] = MHI_TRE_DATA_DWORD0(info->len);
++		mhi_tre->dword[1] = MHI_TRE_DATA_DWORD1(bei, eot, eob, chain);
++	}
+ 
+ 	trace_mhi_gen_tre(mhi_cntrl, mhi_chan, mhi_tre);
+ 	/* increment WP */
+diff --git a/drivers/bus/mhi/host/pci_generic.c b/drivers/bus/mhi/host/pci_generic.c
+index aea147471..736ce0fe1 100644
+--- a/drivers/bus/mhi/host/pci_generic.c
++++ b/drivers/bus/mhi/host/pci_generic.c
+@@ -366,6 +366,26 @@ static const struct mhi_channel_config modem_qcom_v1_mhi_channels[] = {
+ static const struct mhi_channel_config modem_qcom_sdx55_mhi_channels[] = {
+ 	MHI_CHANNEL_CONFIG_UL_SBL(2, "SAHARA", 128, 6),
+ 	MHI_CHANNEL_CONFIG_DL_SBL(3, "SAHARA", 128, 6),
++	/*
++	 * EFS, QMI1, TF and DUN are not in the upstream SDX55 table but this
++	 * modem exposes them, and the bring-up depends on all four:
++	 *   EFS  (10/11) the modem sends a remotefs_sahara HELLO here every
++	 *                ~90 s and asserts if the host does not answer, which
++	 *                is the "dies after ~135 s" failure.
++	 *   QMI1 (16/17) second QMI instance.
++	 *   TF   (22/23) trace/filter.
++	 *   DUN  (32/33) becomes /dev/wwan0at0 (mhi_wwan_ctrl, WWAN_PORT_AT).
++	 * Without them mhi_net and the data path come up but the modem has no
++	 * one to answer EFS and resets itself about 100 s after mission mode.
++	 */
++	MHI_CHANNEL_CONFIG_UL(10, "EFS", 64, 1),
++	MHI_CHANNEL_CONFIG_DL(11, "EFS", 64, 1),
++	MHI_CHANNEL_CONFIG_UL(16, "QMI1", 64, 3),
++	MHI_CHANNEL_CONFIG_DL(17, "QMI1", 64, 3),
++	MHI_CHANNEL_CONFIG_UL(22, "TF", 64, 2),
++	MHI_CHANNEL_CONFIG_DL(23, "TF", 64, 2),
++	MHI_CHANNEL_CONFIG_UL(32, "DUN", 64, 3),
++	MHI_CHANNEL_CONFIG_DL(33, "DUN", 64, 3),
+ 	MHI_CHANNEL_CONFIG_UL(4, "DIAG", 16, 1),
+ 	MHI_CHANNEL_CONFIG_DL(5, "DIAG", 16, 1),
+ 	MHI_CHANNEL_CONFIG_UL(12, "MBIM", 4, 0),
+@@ -378,8 +398,42 @@ static const struct mhi_channel_config modem_qcom_sdx55_mhi_channels[] = {
+ 	MHI_CHANNEL_CONFIG_DL_FP(35, "FIREHOSE", 32, 0),
+ 	MHI_CHANNEL_CONFIG_UL(46, "IP_SW0", 64, 2),
+ 	MHI_CHANNEL_CONFIG_DL(47, "IP_SW0", 64, 3),
+-	MHI_CHANNEL_CONFIG_HW_UL(100, "IP_HW0", 128, 4),
+-	MHI_CHANNEL_CONFIG_HW_DL(101, "IP_HW0", 128, 5),
++	MHI_CHANNEL_CONFIG_HW_UL(100, "IP_HW0", 512, 4),
++	MHI_CHANNEL_CONFIG_HW_DL(101, "IP_HW0", 512, 5),
++	/*
++	 * chan 104 is the second DL channel of the IP_HW0 pair (downstream
++	 * kona-mhi.dtsi: "IP_HW0_RSC", num-elements 512, event-ring 8,
++	 * chan-dir 2, doorbell-mode 3).  mhi_net queues RX buffers on it in
++	 * addition to chan 101; without it the modem never starts sending on
++	 * the data path.
++	 *
++	 * local-elements must be larger than num-elements: the device has
++	 * internal logical channels, so the host can queue far more buffers
++	 * than the transfer ring holds.  With the two equal the modem sees a
++	 * shallow DL ring and stays silent.
++	 */
++	{
++		.num = 104,
++		.name = "IP_HW0_RSC",
++		.num_elements = 512,
++		.local_elements = 3078,
++		.event_ring = 5,
++		.dir = DMA_FROM_DEVICE,
++		.type = MHI_CH_TYPE_INBOUND_COALESCED,
++		.ee_mask = BIT(MHI_EE_AMSS),
++		.pollcfg = 0,
++		.doorbell = MHI_DB_BRST_ENABLE,
++		.lpm_notify = false,
++		.offload_channel = false,
++		.doorbell_mode_switch = false,
++	},
++	/*
++	 * QMAP DFC control channel.  The modem gates uplink on a per-bearer
++	 * grant it only announces here, so nothing goes up without a client:
++	 * rmnet_ctl_probe.ko claims this pair and answers the grants.
++	 */
++	MHI_CHANNEL_CONFIG_UL(109, "RMNET_CTL", 128, 7),
++	MHI_CHANNEL_CONFIG_DL(110, "RMNET_CTL", 128, 8),
+ };
+ 
+ static struct mhi_event_config modem_qcom_v1_mhi_events[] = {
+@@ -433,9 +487,13 @@ static struct mhi_event_config modem_qcom_sdx55_mhi_events[] = {
+ 	MHI_EVENT_CONFIG_SW_DATA(3, 64),
+ 	/* Hardware channels request dedicated hardware event rings */
+ 	MHI_EVENT_CONFIG_HW_DATA(4, 1024, 100),
+-	MHI_EVENT_CONFIG_HW_DATA(5, 2048, 101),
++	/* ring 5 is shared by 101 and the 104 RSC channel */
++	MHI_EVENT_CONFIG_HW_DATA(5, 2048, U32_MAX),
+ 	/* Sahara dedicated event ring */
+ 	MHI_EVENT_CONFIG_SW_DATA(6, 256),
++	/* RMNET_CTL pair */
++	MHI_EVENT_CONFIG_SW_DATA(7, 128),
++	MHI_EVENT_CONFIG_SW_DATA(8, 128),
+ };
+ 
+ static const struct mhi_controller_config modem_qcom_sdx55_config = {

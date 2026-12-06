@@ -1,0 +1,15 @@
+[Unit]
+Description=Enable the SDX55M modem inside ModemManager
+# ModemManager leaves modems disabled; normally a desktop client (plasma-nm)
+# enables them, but this image has no NM wwan plugin, so nothing would.
+After=ModemManager.service lmi-at-tty.service lmi-atd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# MM needs a few seconds to probe ttyACM0 before the modem object exists.
+ExecStart=/bin/sh -c 'for i in $(seq 1 30); do mmcli -L 2>/dev/null | grep -q Modem && break; sleep 2; done; exec mmcli -m any -e'
+TimeoutStartSec=90
+
+[Install]
+WantedBy=multi-user.target

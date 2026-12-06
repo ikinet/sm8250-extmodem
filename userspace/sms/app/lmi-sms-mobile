@@ -1,0 +1,3 @@
+#!/bin/sh
+# lmi 短信 Kirigami 前端（PySide6 + QML）。旧版 QtWidgets 在 /usr/local/bin/lmi-sms-gui。
+exec python3 /usr/local/lib/lmi-sms-mobile/main.py "$@"

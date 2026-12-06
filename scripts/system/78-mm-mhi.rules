@@ -1,0 +1,17 @@
+# Qualcomm SDX55 over PCIe MHI (mainline mhi_net + mhi_wwan_ctrl).
+#
+# Deliberately does NOT set ID_MM_QCOM_SOC.  That flag selects ModemManager's
+# qcom-soc plugin, whose peek_port_qmi_for_data() only accepts DRIVERS=="ipa"
+# and DRIVERS=="bam-dmux" and otherwise fails with
+#   "Unsupported QMI kernel driver for 'net/mhi_hwip0': mhi_net"
+# The generic QMI plugin (src/mm-broadband-modem-qmi.c) *does* list mhi_net as
+# a supported data port, so the ports only need to be grouped into one device.
+#
+# Both nodes live under .../0002:01:00.0/mhi0/, so one physdev UID is enough.
+
+ACTION!="add|change|move|bind", GOTO="mm_mhi_end"
+
+SUBSYSTEM=="net",  KERNEL=="mhi_hwip*", ENV{ID_MM_PHYSDEV_UID}="mhi", ENV{ID_MM_CANDIDATE}="1"
+SUBSYSTEM=="wwan", KERNEL=="wwan*",     ENV{ID_MM_PHYSDEV_UID}="mhi", ENV{ID_MM_CANDIDATE}="1"
+
+LABEL="mm_mhi_end"

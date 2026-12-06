@@ -1,0 +1,12 @@
+[Unit]
+Description=Tune the SDX55M data path (RPS, backlog, IRQ affinity)
+After=mhiraw.service
+Wants=mhiraw.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh /usr/local/sbin/mhi-tune.sh
+
+[Install]
+WantedBy=multi-user.target

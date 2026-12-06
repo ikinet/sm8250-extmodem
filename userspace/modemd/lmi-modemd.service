@@ -1,0 +1,15 @@
+[Unit]
+Description=lmi SDX55M mobile data supervisor
+After=network-pre.target systemd-resolved.service
+Wants=systemd-resolved.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/lmi-modemd
+Restart=always
+RestartSec=3
+# The supervisor already tears the link down; a slow stop must not hang boot.
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,33 @@
+# 实验产物
+logs/
+out/
+*.log
+*.ko
+*.o
+*.mod
+*.mod.c
+*.cmd
+modules.order
+Module.symvers
+
+# 私有 / 脱敏前的原件
+*.private-orig
+*.bak
+*.bak-*
+*.orig
+*.orig-*
+
+# Python
+__pycache__/
+*.pyc
+
+# 编辑器 / 虚拟环境
+.venv/
+.DS_Store
+*.swp
+
+# 仓库备份
+*.bundle
+
+# 内核编译的临时树与产物（build.sh 生成，可随时删）
+build/

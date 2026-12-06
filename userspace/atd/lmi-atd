@@ -1,0 +1,916 @@
+#!/usr/bin/env python3
+"""lmi-atd - AT broker for the external SDX55M modem on lmi.
+
+The modem exposes exactly one AT port (/dev/wwan0at0) and the kernel gives no
+per-client demultiplexing: every opener shares the same rx queue, so whoever
+reads first steals the bytes.  This daemon is therefore the only process that
+opens the port; everything else talks to it over a Unix socket or through a
+pseudo terminal.
+
+Why it exists: lmi-sms used to own the port, which meant ModemManager could
+never initialise (it timed out on the same port) and every debug script had to
+stop the SMS daemon first.  OpenWrt has the same component under the name
+ubus-at-daemon (QModem); this is the same idea over a Unix socket.
+
+Layout:
+
+    lmi-sms / lmi-at / scripts --+-- /run/lmi-at.sock --+
+    minicom / third-party tools --+-- /dev/lmi-at (pty)-+--> lmi-atd --> /dev/wwan0at0
+
+Protocol: one JSON request per line, one JSON reply per line.
+
+    {"op":"at","cmd":"AT+CSQ","timeout":3}
+      -> {"ok":true,"lines":["+CSQ: 24,99","OK"],"code":"OK","ms":42}
+
+    {"op":"batch","steps":[{"cmd":"AT+CMGF=1"},
+                           {"cmd":"AT+CMGS=\\"138...\\"","body":"hi\\u001a","timeout":200}],
+     "restore":[{"cmd":"AT+CMGF=0"}]}
+      -> {"ok":true,"results":[...]}
+
+    {"op":"subscribe"}          -> streams {"urc":"+CMTI: \\"ME\\",3"}
+    {"op":"status"}             -> port/broker state
+
+A batch is atomic: CMGF/CSCS/CSMP are modem-global state, so an SMS send must
+not be interleaved with another client's command.
+
+Config: /etc/lmi-atd.conf (optional), keys:
+    dev=/dev/wwan0at0
+    sock=/run/lmi-at.sock
+    pty=/dev/lmi-at
+    pty_enable=1
+    queue=8            max queued requests before clients get "busy"
+    wait=30            max seconds a request may sit in the queue
+    urc=+CMTI:         (repeatable) URC line prefixes
+    deny=ATD           (repeatable) command prefixes refused with ERROR
+    init=AT            (repeatable) commands run once after the port opens
+"""
+
+import errno
+import grp
+import json
+import os
+import queue
+import select
+import signal
+import socket
+import socketserver
+import struct
+import sys
+import termios
+import threading
+import time
+import tty
+
+CONF_PATH = os.environ.get("LMI_ATD_CONF", "/etc/lmi-atd.conf")
+
+CONF = {
+    "dev": "/dev/wwan0at0",
+    "sock": "/run/lmi-at.sock",
+    "pty": "/dev/lmi-at",
+    "pty_enable": "1",
+    "queue": "8",
+    "wait": "30",
+}
+
+DEFAULT_URC = ["+CMTI:", "+CMT:", "RING", "+CREG:", "+CGREG:", "+CEREG:",
+               "+CGEV:", "+CIEV:", "NO CARRIER", "^"]
+DEFAULT_INIT = ["AT", 'AT+CSCS="GSM"', "AT+CMGF=0", "AT+CNMI=2,1,0,0,0"]
+DEFAULT_DENY = ["ATD", "AT+CGACT=1", "AT+CGDATA", "AT+CFUN=0", "AT+CFUN=4"]
+# 这块 SDX55 固件对身份查询命令只回内容行、不回最终结果码（实测 AT+CGMI /
+# AT+CGMR）。ModemManager 的探测步骤等不到 OK 就会放弃整条 AT 口，所以这些
+# 命令改为「收到内容行后静默 N 秒即算完成」，由中继补一个 OK。
+DEFAULT_NOFINAL = ["AT+CGMI", "AT+CGMM", "AT+CGMR", "AT+CGSN", "AT+GCAP", "ATI"]
+
+URC = list(DEFAULT_URC)
+INIT = list(DEFAULT_INIT)
+DENY = list(DEFAULT_DENY)
+NOFINAL = list(DEFAULT_NOFINAL)
+
+FINAL_CODES = ("OK", "ERROR")
+FINAL_PREFIX = ("+CME ERROR:", "+CMS ERROR:")
+
+# Reopening /dev/wwan0at0 is not a cheap operation: every close/open pair
+# RESETs and re-STARTs MHI channels 32/33 (DUN), which run over the same PCIe
+# link as the data path.  On 2026-12-06 a 2 s retry loop closed and reopened
+# the port 31 times in four minutes and took the whole link down:
+#   lmi-atd: timeout AT+CPMS -> port closed -> port open   (every ~8 s, x31)
+#   pcieport: Recovering Root Port due to Link Down
+#   mhi-pci-generic: Device died / Recovery failed: -11
+# The modem did not come back; only a full power cycle helped.
+#
+# So back off.  Normal recovery (sahara reload + mission) was measured at
+# 8-20 s on this unit (sahara ExecMainStart->ActiveEnter = 8 s, wwan0at0
+# attached at kernel t+7 s), so 10 s is a reasonable floor and 300 s is a
+# conservative ceiling, not a measured requirement.
+#
+# The counter is "reopens since the modem last answered an AT command", and
+# only a reply clears it -- *not* a successful open.  Opening /dev/wwan0at0
+# succeeds whenever the MHI channel exists, so it says nothing about whether
+# the modem is alive: in the incident above every single open succeeded and
+# the modem was mute the whole time.  Clearing on open would pin the delay at
+# 10 s forever (measured: 5 reopens in 75 s, fail #1 every time).  A single
+# slow command (e.g. +CMGS can take 60-200 s) still costs at most one 10 s
+# step, because the next real answer clears it.
+REOPEN_BASE = 10.0
+REOPEN_MAX = 300.0
+
+
+def log(msg):
+    sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), msg))
+    sys.stderr.flush()
+
+
+def load_conf():
+    try:
+        with open(CONF_PATH) as f:
+            lines = f.readlines()
+    except OSError:
+        return
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"')
+        if k == "urc":
+            if URC is DEFAULT_URC:
+                URC.clear()
+            URC.append(v)
+        elif k == "init":
+            if INIT is DEFAULT_INIT:
+                INIT.clear()
+            INIT.append(v)
+        elif k == "deny":
+            if DENY is DEFAULT_DENY:
+                DENY.clear()
+            DENY.append(v)
+        elif k == "nofinal":
+            if NOFINAL is DEFAULT_NOFINAL:
+                NOFINAL.clear()
+            NOFINAL.append(v)
+        else:
+            CONF[k] = v
+
+
+# --------------------------------------------------------------- AT 解析
+
+class LineParser:
+    """Byte stream -> ('line', str) / ('prompt',).
+
+    The '> ' prompt has no line terminator, so it has to be recognised before
+    splitting on newlines.
+    """
+
+    def __init__(self):
+        self.buf = b""
+
+    def feed(self, data):
+        self.buf += data
+        out = []
+        while True:
+            if self.buf.endswith(b"> "):
+                self.buf = self.buf[:-2]
+                out.append(("prompt",))
+                continue
+            if self.buf == b">":
+                self.buf = b""
+                out.append(("prompt",))
+                continue
+            i = self.buf.find(b"\n")
+            if i < 0:
+                break
+            line = self.buf[:i].rstrip(b"\r")
+            self.buf = self.buf[i + 1:]
+            out.append(("line", line.decode("utf-8", "replace")))
+        return out
+
+
+def is_urc(line, txn_cmd=None):
+    """True when `line` is an unsolicited result code.
+
+    A prefix match on its own is not enough: AT+CREG? / AT+CGREG? / AT+CEREG?
+    answer with the very same +CREG: / +CGREG: / +CEREG: prefixes, so treating
+    every such line as a URC swallowed the answer and handed the client a bare
+    OK (M413: `lmi-at 'AT+CREG?'` printed nothing, and ModemManager only ever
+    saw its registration queries as unsolicited events).  A line belongs to the
+    running transaction when that transaction's command is the query for it.
+    """
+    for p in URC:
+        if not line.startswith(p):
+            continue
+        if txn_cmd:
+            head = line.split(":", 1)[0].upper().strip()
+            if head and txn_cmd.upper().strip().startswith("AT" + head):
+                return False
+        return True
+    return False
+
+
+def is_final(line):
+    return line in FINAL_CODES or line.startswith(FINAL_PREFIX)
+
+
+def denied(cmd):
+    up = cmd.upper()
+    for p in DENY:
+        if up.startswith(p.upper()):
+            return True
+    return False
+
+
+def nofinal(cmd):
+    """True if the firmware answers this command without a final result code."""
+    up = cmd.strip().upper()
+    for p in NOFINAL:
+        if up.startswith(p.upper()):
+            return True
+    return False
+
+
+# --------------------------------------------------------------- 事务
+
+class Txn:
+    """One client request: a list of steps executed without interleaving."""
+
+    def __init__(self, steps, source="socket", wait=30.0):
+        self.steps = [dict(s) for s in steps]
+        self.source = source
+        self.i = -1
+        self.lines = []
+        self.results = []
+        self.code = None
+        self.error = None
+        self.ok = False
+        self.event = threading.Event()
+        self.queued_at = time.time()
+        self.started_at = 0.0
+        self.deadline = 0.0
+        self.await_body = False
+        self.nofinal = False
+        self.wait = wait
+
+    def result(self):
+        if len(self.results) == 1 and self.code is not None:
+            return {"ok": self.ok, "lines": self.results[0]["lines"],
+                    "code": self.results[0]["code"],
+                    "ms": int((time.time() - self.started_at) * 1000)}
+        out = {"ok": self.ok, "results": self.results}
+        if self.code is not None:
+            out["code"] = self.code
+            out["lines"] = self.lines
+        if self.error:
+            out["error"] = self.error
+        return out
+
+
+# --------------------------------------------------------------- 中继
+
+class Broker:
+    def __init__(self):
+        self.dev = CONF["dev"]
+        self.fd = None
+        self.running = True
+        self.parser = LineParser()
+        self.q = queue.Queue(maxsize=int(CONF.get("queue", "8")))
+        self.txn = None
+        self.init_q = []
+        self.last_rx = 0.0              # last byte seen from the modem
+        self.subs = set()
+        self.subs_lock = threading.Lock()
+        self.stats = {"tx": 0, "rx": 0, "urc": 0, "timeouts": 0, "reopens": 0,
+                      "busy": 0}
+        self.next_open = 0.0
+        self.reopen_fails = 0           # consecutive reopens without an AT reply
+        self.pty_master = None
+        self.pty_slave = None
+        self.pty_buf = b""
+        self.pty_body = None          # Txn waiting for the message body
+        self.pty_body_buf = b""
+        self.pty_pending = []
+
+    # ---- 端口 ----
+
+    def open_port(self):
+        try:
+            fd = os.open(self.dev, os.O_RDWR | os.O_NONBLOCK)
+        except OSError as e:
+            log("open %s failed: %s" % (self.dev, e))
+            return False
+        try:
+            # Block non-root openers: the kernel shares the rx queue between
+            # every opener, so a stray reader steals our responses.
+            import fcntl
+            fcntl.ioctl(fd, termios.TIOCEXCL)
+        except OSError:
+            pass
+        self.fd = fd
+        self.parser = LineParser()
+        log("port %s open" % self.dev)
+        if INIT:
+            # A fresh port may come back from a modem reset with the UCS2 /
+            # text-mode defaults, so put it in the state every client expects.
+            self.submit([{"cmd": c, "timeout": 3} for c in INIT],
+                        source="init", wait=5)
+        return True
+
+    def _backoff(self):
+        """Schedule the next reopen, doubling the delay on each failure.
+
+        A lone AT timeout is usually just a busy modem; only repeated reopens
+        without any answer in between point at the link.  Exponential backoff
+        tells the two apart without hammering MHI 32/33 (see REOPEN_BASE).
+        """
+        self.reopen_fails += 1
+        delay = min(REOPEN_BASE * (2 ** (self.reopen_fails - 1)), REOPEN_MAX)
+        self.next_open = time.time() + delay
+        log("next open in %.0f s (fail #%d)" % (delay, self.reopen_fails))
+
+    def close_port(self, why=""):
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+            self.stats["reopens"] += 1
+            log("port closed%s" % ((" (%s)" % why) if why else ""))
+        if self.txn is not None:
+            self._finish(self.txn, False, None, "port reset")
+        if self.running:            # no point scheduling a reopen while exiting
+            self._backoff()
+
+    def write(self, data):
+        if self.fd is None:
+            raise IOError("port closed")
+        try:
+            os.write(self.fd, data)
+            self.stats["tx"] += 1
+        except OSError as e:
+            if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                self.close_port("write: %s" % e)
+                raise
+
+    # ---- 事务 ----
+
+    def submit(self, steps, source="socket", wait=None):
+        if wait is None:
+            wait = float(CONF.get("wait", "30"))
+        t = Txn(steps, source=source, wait=wait)
+        try:
+            self.q.put_nowait(t)
+        except queue.Full:
+            self.stats["busy"] += 1
+            t.ok = False
+            t.error = "busy"
+            t.event.set()
+        return t
+
+    def _start(self, t):
+        t.started_at = time.time()
+        self.txn = t
+        self._send_step(t, 0)
+
+    def _send_step(self, t, idx):
+        t.i = idx
+        step = t.steps[idx]
+        t.lines = []
+        t.await_body = bool(step.get("body"))
+        t.nofinal = nofinal(step["cmd"])
+        t.deadline = time.time() + float(step.get("timeout", 10))
+        cmd = step["cmd"]
+        # force 只给 root 用（见 Handler）：开机脚本要做 CFUN=0/1 的射频循环，
+        # 而 CFUN=0 在默认 deny 表里，客户端直接发只会拿到合成的 ERROR。
+        if denied(cmd) and not step.get("force"):
+            log("denied: %s" % cmd)
+            t.lines = ["ERROR"]
+            self._finish(t, False, "ERROR", "denied")
+            return
+        try:
+            self.write(cmd.encode() + b"\r")
+        except (IOError, OSError):
+            self._finish(t, False, None, "port reset")
+            return
+
+    def _step_ok(self, t):
+        """Current step succeeded: record it and move on (or finish)."""
+        t.results.append({"cmd": t.steps[t.i]["cmd"],
+                          "lines": list(t.lines), "code": "OK"})
+        if t.i + 1 < len(t.steps):
+            self._send_step(t, t.i + 1)
+        else:
+            t.code = "OK"
+            t.ok = True
+            self.txn = None
+            t.event.set()
+
+    def _check_quiet(self):
+        """Complete a no-final-result step once the modem has gone quiet.
+
+        AT+CGMI / AT+CGMR on this firmware answer with a content line and no
+        OK.  Waiting for the full timeout makes ModemManager drop the port, so
+        after a short silence the missing final result code is synthesised.
+        """
+        t = self.txn
+        if t is None or t.i < 0 or not getattr(t, "nofinal", False):
+            return
+        if t.await_body or getattr(t, "awaiting_pty_body", False):
+            return
+        if not t.lines:
+            return
+        if time.time() - self.last_rx < 0.5:
+            return
+        log("no final code: %s -> synthetic OK" % t.steps[t.i]["cmd"])
+        t.lines.append("OK")
+        self._step_ok(t)
+
+    def _finish(self, t, ok, code, error=None):
+        t.ok = ok
+        t.code = code
+        t.error = error
+        # A real answer proves the port is healthy again, so the reopen
+        # backoff starts over instead of staying permanently inflated by one
+        # isolated outage.
+        if ok and error is None:
+            self.reopen_fails = 0
+        if t.i >= 0 and t.i < len(t.steps):
+            t.results.append({"cmd": t.steps[t.i]["cmd"],
+                              "lines": list(t.lines), "code": code})
+        self.txn = None
+        t.event.set()
+
+    def _on_line(self, line):
+        t = self.txn
+        cur = t.steps[t.i]["cmd"] if t is not None and 0 <= t.i < len(t.steps) else None
+        if is_urc(line, cur):
+            self.stats["urc"] += 1
+            self._broadcast_urc(line)
+            return
+        if t is None:
+            return
+        if is_final(line):
+            t.lines.append(line)
+            if line == "OK":
+                self._step_ok(t)
+            else:
+                self._finish(t, False, line)
+            return
+        t.lines.append(line)
+
+    def _on_prompt(self):
+        t = self.txn
+        if t is None:
+            return
+        if t.await_body:
+            # socket client supplied the body up front (CMGS)
+            t.await_body = False
+            step = t.steps[t.i]
+            body = step["body"]
+            if isinstance(body, str):
+                body = body.encode()
+            try:
+                self.write(body)
+                t.deadline = time.time() + float(step.get("timeout", 200))
+            except (IOError, OSError):
+                self._finish(t, False, None, "port reset")
+        elif getattr(t, "pty_wants_body", False):
+            # pseudo-terminal client: hand the prompt over and wait for it to
+            # type the body; a human needs much longer than the command timeout
+            t.awaiting_pty_body = True
+            t.deadline = time.time() + 180
+        else:
+            t.lines.append(">")
+
+    def _broadcast_urc(self, line):
+        log("urc %s" % line)
+        with self.subs_lock:
+            subs = list(self.subs)
+        for q in subs:
+            try:
+                q.put_nowait(line)
+            except queue.Full:
+                pass
+        if self.pty_master is not None:
+            self._pty_write(("\r\n%s\r\n" % line).encode())
+
+    def _timeout(self, t):
+        self.stats["timeouts"] += 1
+        log("timeout: %s (%.0fs)" % (t.steps[t.i]["cmd"], float(
+            t.steps[t.i].get("timeout", 10))))
+        # Probe before giving up: a slow +CMGS is normal (60-200 s), a dead
+        # parser is not.  If AT does not answer, drop the port and reopen.
+        if not self._probe():
+            self.close_port("no answer to AT after timeout")
+        self._finish(t, False, None, "timeout")
+
+    def _probe(self, timeout=3.0):
+        """Synchronous AT probe; only used when the port is already suspect.
+
+        Everything read here is thrown away: it can only be the tail of the
+        command that just timed out, and feeding it to the parser would
+        mis-attribute it to the next transaction.
+        """
+        if self.fd is None:
+            return False
+        try:
+            self.write(b"AT\r")
+        except (IOError, OSError):
+            return False
+        end = time.time() + timeout
+        buf = b""
+        while time.time() < end:
+            r, _, _ = select.select([self.fd], [], [], 0.1)
+            if not r:
+                continue
+            try:
+                d = os.read(self.fd, 4096)
+            except OSError:
+                return False
+            if not d:
+                return False
+            buf += d
+            if b"OK" in buf:
+                self._drain_stale()
+                return True
+        return False
+
+    def _drain_stale(self):
+        """Discard whatever is still queued on the port after a timeout."""
+        end = time.time() + 0.3
+        while time.time() < end:
+            try:
+                r, _, _ = select.select([self.fd], [], [], 0.02)
+            except OSError:
+                return
+            if not r:
+                return
+            try:
+                os.read(self.fd, 4096)
+            except OSError:
+                return
+
+    # ---- PTY ----
+
+    def open_pty(self):
+        if CONF.get("pty_enable", "1") != "1":
+            return
+        link = CONF["pty"]
+        real = CONF.get("tty", "")
+        if real:
+            # Real tty backend: a dummy_hcd + acm gadget pair.  ModemManager
+            # only enumerates udev tty devices, so the pty below is invisible
+            # to it; the ttyGS side is what it can open.
+            try:
+                fd = os.open(real, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+            except OSError as e:
+                log("tty %s open failed: %s (falling back to a pty)" % (real, e))
+                fd = None
+            if fd is not None:
+                try:
+                    tty.setraw(fd)
+                    termios.tcflush(fd, termios.TCIOFLUSH)
+                except termios.error as e:
+                    log("tty %s raw mode: %s" % (real, e))
+                self.pty_master = fd
+                self.pty_slave = None
+                try:
+                    if os.path.islink(link) or os.path.exists(link):
+                        os.unlink(link)
+                    os.symlink(real, link)
+                except OSError as e:
+                    log("symlink %s -> %s failed: %s" % (link, real, e))
+                log("tty front-end %s (link %s)" % (real, link))
+                return
+        try:
+            master, slave = os.openpty()
+        except OSError as e:
+            log("openpty failed: %s" % e)
+            return
+        tty.setraw(slave)
+        os.set_blocking(master, False)
+        os.set_blocking(slave, False)
+        name = os.ttyname(slave)
+        link = CONF["pty"]
+        try:
+            if os.path.islink(link) or os.path.exists(link):
+                os.unlink(link)
+            os.symlink(name, link)
+        except OSError as e:
+            log("symlink %s -> %s failed: %s" % (link, name, e))
+        self.pty_master = master
+        self.pty_slave = slave          # kept open so master never returns EIO
+        log("pty %s -> %s" % (link, name))
+
+    def _pty_write(self, data):
+        if self.pty_master is None:
+            return
+        try:
+            os.write(self.pty_master, data)
+        except OSError as e:
+            if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                log("pty write: %s" % e)
+
+    def _pty_input(self, data):
+        if self.pty_body is not None:
+            self.pty_body_buf += data
+            i = self.pty_body_buf.find(b"\x1a")
+            if i < 0:
+                return
+            body = self.pty_body_buf[:i]
+            self.pty_body_buf = self.pty_body_buf[i + 1:]
+            t = self.pty_body
+            self.pty_body = None
+            t.awaiting_pty_body = False
+            t.deadline = time.time() + 200
+            try:
+                self.write(body + b"\x1a")
+            except (IOError, OSError):
+                self._finish(t, False, None, "port reset")
+            return
+
+        self.pty_buf += data
+        while True:
+            hits = [i for i in (self.pty_buf.find(b"\r"),
+                                self.pty_buf.find(b"\n")) if i >= 0]
+            if not hits:
+                break
+            idx = min(hits)
+            line = self.pty_buf[:idx].strip()
+            self.pty_buf = self.pty_buf[idx + 1:].lstrip(b"\r\n")
+            if not line:
+                continue
+            cmd = line.decode("utf-8", "replace")
+            if not cmd.upper().startswith("AT"):
+                # A getty or a stray `cat` on the tty writes whatever it likes;
+                # feeding that to the modem would just burn a timeout each.
+                log("pty: ignoring non-AT line %r" % cmd[:40])
+                continue
+            t = self.submit([{"cmd": cmd, "timeout": 10}], source="pty")
+            t.pty_wants_body = True
+            self.pty_pending.append(t)
+
+    def _pty_reap(self):
+        """Write finished PTY transactions back to the pseudo terminal."""
+        if not self.pty_pending:
+            return
+        keep = []
+        for t in self.pty_pending:
+            if getattr(t, "awaiting_pty_body", False):
+                if not getattr(t, "pty_prompt_sent", False):
+                    t.pty_prompt_sent = True
+                    self._pty_write(b"\r\n> ")
+                    self.pty_body = t
+                    self.pty_body_buf = b""
+                keep.append(t)
+                continue
+            if not t.event.is_set():
+                keep.append(t)
+                continue
+            if t.error == "busy":
+                self._pty_write(b"\r\nBUSY\r\n")
+                continue
+            out = "\r\n" + "\r\n".join(t.lines) + "\r\n"
+            self._pty_write(out.encode())
+        self.pty_pending = keep
+
+    # ---- 主循环 ----
+
+    def serve(self):
+        self.open_pty()
+        while self.running:
+            now = time.time()
+            if self.fd is None:
+                if now >= self.next_open:
+                    # Deliberately no counter reset on a successful open: the
+                    # open only proves the MHI channel is there, not that the
+                    # modem answers.  See the REOPEN_BASE comment.
+                    if not self.open_port():
+                        # The node is gone, i.e. the modem is still coming up.
+                        # Same backoff as close_port; do not poll it every 2 s.
+                        self._backoff()
+                time.sleep(0.05)
+                continue
+
+            watch = [self.fd]
+            if self.pty_master is not None:
+                watch.append(self.pty_master)
+            try:
+                r, _, _ = select.select(watch, [], [], 0.05)
+            except OSError:
+                self.close_port("select")
+                continue
+
+            for fd in r:
+                if fd == self.fd:
+                    try:
+                        data = os.read(self.fd, 4096)
+                    except OSError as e:
+                        if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                            continue
+                        self.close_port("read: %s" % e)
+                        break
+                    if not data:
+                        self.close_port("eof")
+                        break
+                    self.stats["rx"] += len(data)
+                    self.last_rx = time.time()
+                    for ev in self.parser.feed(data):
+                        if ev[0] == "line":
+                            self._on_line(ev[1])
+                        else:
+                            self._on_prompt()
+                elif fd == self.pty_master:
+                    try:
+                        data = os.read(self.pty_master, 4096)
+                    except OSError as e:
+                        if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                            continue
+                        # EIO on a real tty means the other side hung up;
+                        # without the sleep select() would spin on it.
+                        time.sleep(0.2)
+                        data = b""
+                    if data:
+                        self._pty_input(data)
+
+            if self.fd is None:
+                continue
+
+            self._pty_reap()
+
+            if self.txn is None:
+                t = None
+                try:
+                    t = self.q.get_nowait()
+                except queue.Empty:
+                    pass
+                if t is not None:
+                    if time.time() - t.queued_at > t.wait:
+                        self.stats["busy"] += 1
+                        t.ok = False
+                        t.error = "busy"
+                        t.event.set()
+                    else:
+                        self._start(t)
+            elif time.time() > self.txn.deadline:
+                self._timeout(self.txn)
+            else:
+                self._check_quiet()
+
+        self.close_port("shutdown")
+
+    # ---- 状态 ----
+
+    def status(self):
+        with self.subs_lock:
+            nsub = len(self.subs)
+        return {
+            "ok": True,
+            "dev": self.dev,
+            "alive": self.fd is not None,
+            "busy": self.txn is not None,
+            "queued": self.q.qsize(),
+            "subscribers": nsub,
+            "pty": CONF.get("pty") if self.pty_master else None,
+            "stats": dict(self.stats),
+        }
+
+
+# --------------------------------------------------------------- 控制口
+
+class Handler(socketserver.StreamRequestHandler):
+    broker = None
+
+    def handle(self):
+        # socket 是 root:armada 0660，桌面上任何 armada 进程都能连；deny 表里
+        # 是关射频/拨号的命令，所以 force 只认 root（SO_PEERCRED），不是靠客户端自觉。
+        try:
+            creds = self.request.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            _, peer_uid, _ = struct.unpack("3i", creds)
+        except OSError:
+            peer_uid = -1
+        try:
+            line = self.rfile.readline(65536)
+        except OSError:
+            return
+        if not line:
+            return
+        try:
+            req = json.loads(line.decode())
+        except ValueError:
+            self._send({"ok": False, "error": "bad json"})
+            return
+        op = req.get("op", "status")
+        b = self.broker
+        if req.get("force") and peer_uid != 0:
+            self._send({"ok": False, "error": "force requires root"})
+            return
+        if op == "status":
+            self._send(b.status())
+        elif op == "at":
+            step = {"cmd": req["cmd"],
+                    "timeout": float(req.get("timeout", 10))}
+            if req.get("force"):
+                step["force"] = True
+            self._run([step], req)
+        elif op == "batch":
+            steps = req.get("steps") or []
+            if req.get("force"):
+                steps = [dict(s, force=True) for s in steps]
+            self._run(steps, req, req.get("restore"))
+        elif op == "subscribe":
+            self._subscribe()
+        else:
+            self._send({"ok": False, "error": "unknown op"})
+
+    def _run(self, steps, req, restore=None):
+        if not steps:
+            self._send({"ok": False, "error": "no steps"})
+            return
+        total = sum(float(s.get("timeout", 10)) for s in steps)
+        t = self.broker.submit(steps, wait=float(req.get("wait", 30)))
+        t.event.wait(total + 10)
+        if not t.event.is_set():
+            self._send({"ok": False, "error": "timeout"})
+            return
+        res = t.result()
+        if restore:
+            # best effort: put the modem back the way other clients expect
+            r = self.broker.submit(restore, wait=10)
+            r.event.wait(15)
+        self._send(res)
+
+    def _subscribe(self):
+        q = queue.Queue(maxsize=256)
+        with self.broker.subs_lock:
+            self.broker.subs.add(q)
+        try:
+            self._send({"ok": True, "subscribed": True})
+            while True:
+                try:
+                    line = q.get(timeout=30)
+                except queue.Empty:
+                    self.wfile.write(b'{"ping":1}\n')
+                    self.wfile.flush()
+                    continue
+                self.wfile.write((json.dumps({"urc": line},
+                                             ensure_ascii=False) + "\n").encode())
+                self.wfile.flush()
+        except OSError:
+            pass
+        finally:
+            with self.broker.subs_lock:
+                self.broker.subs.discard(q)
+
+    def _send(self, obj):
+        try:
+            self.wfile.write((json.dumps(obj, ensure_ascii=False) + "\n").encode())
+        except OSError:
+            pass
+
+
+class Server(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def main():
+    load_conf()
+    b = Broker()
+    Handler.broker = b
+
+    sock = CONF["sock"]
+    os.makedirs(os.path.dirname(sock), exist_ok=True)
+    try:
+        os.unlink(sock)
+    except OSError:
+        pass
+    srv = Server(sock, Handler)
+    try:
+        gid = grp.getgrnam("armada").gr_gid
+        os.chown(sock, 0, gid)
+        os.chmod(sock, 0o660)
+    except (KeyError, OSError):
+        os.chmod(sock, 0o666)
+
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def on_term(_sig, _frm):
+        b.running = False
+        srv.shutdown()
+
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+
+    log("started: dev=%s sock=%s pty=%s" % (CONF["dev"], sock, CONF["pty"]))
+    b.serve()
+    try:
+        os.unlink(sock)
+    except OSError:
+        pass
+    log("stopped")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,16 @@
+[Unit]
+Description=lmi AT relay virtual tty pair (dummy_hcd + acm)
+# lmi-atd opens the ttyGS side, so the pair must exist first.
+Before=lmi-atd.service
+# ModemManager scans udev once at startup; the pair has to be there by then.
+Before=ModemManager.service
+DefaultDependencies=no
+After=sys-kernel-config.mount
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/lmi-at-tty.sh
+
+[Install]
+WantedBy=multi-user.target

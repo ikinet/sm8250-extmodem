@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=短信
+Name[en]=SMS
+Comment=通过 SDX55M 模组收发短信
+Exec=/usr/local/bin/lmi-sms-mobile
+Icon=mail-message-new
+Terminal=false
+Categories=Network;Chat;
+Keywords=sms;短信;
+StartupWMClass=lmi-sms

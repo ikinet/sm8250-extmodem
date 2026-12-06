@@ -1,0 +1,101 @@
+diff --git a/drivers/bus/mhi/host/init.c b/drivers/bus/mhi/host/init.c
+index fd3050889..4ccf21234 100644
+--- a/drivers/bus/mhi/host/init.c
++++ b/drivers/bus/mhi/host/init.c
+@@ -9,6 +9,8 @@
+ #include <linux/device.h>
+ #include <linux/dma-direction.h>
+ #include <linux/dma-mapping.h>
++#include <linux/iommu.h>
++#include <linux/sizes.h>
+ #include <linux/idr.h>
+ #include <linux/interrupt.h>
+ #include <linux/list.h>
+@@ -392,6 +394,9 @@ static int mhi_init_dev_ctxt(struct mhi_controller *mhi_cntrl)
+ 		er_ctxt->rp = er_ctxt->wp = er_ctxt->rbase;
+ 		er_ctxt->rlen = cpu_to_le64(ring->len);
+ 		ring->ctxt_wp = &er_ctxt->wp;
++		dev_info(mhi_cntrl->cntrl_dev,
++			 "MHI-DBG er%u ring iova=0x%llx len=%zu\n",
++			 i, (unsigned long long)ring->iommu_base, ring->len);
+ 	}
+ 
+ 	/* Setup cmd context */
+@@ -421,10 +426,66 @@ static int mhi_init_dev_ctxt(struct mhi_controller *mhi_cntrl)
+ 		cmd_ctxt->rp = cmd_ctxt->wp = cmd_ctxt->rbase;
+ 		cmd_ctxt->rlen = cpu_to_le64(ring->len);
+ 		ring->ctxt_wp = &cmd_ctxt->wp;
++		dev_info(mhi_cntrl->cntrl_dev,
++			 "MHI-DBG cmd%u ring iova=0x%llx len=%zu\n",
++			 i, (unsigned long long)ring->iommu_base, ring->len);
+ 	}
+ 
+ 	mhi_cntrl->mhi_ctxt = mhi_ctxt;
+ 
++	dev_info(mhi_cntrl->cntrl_dev,
++		 "MHI-DBG ctxt chan=0x%llx er=0x%llx cmd=0x%llx iova=[0x%llx..0x%llx]\n",
++		 (unsigned long long)mhi_ctxt->chan_ctxt_addr,
++		 (unsigned long long)mhi_ctxt->er_ctxt_addr,
++		 (unsigned long long)mhi_ctxt->cmd_ctxt_addr,
++		 (unsigned long long)mhi_cntrl->iova_start,
++		 (unsigned long long)mhi_cntrl->iova_stop);
++
++	/*
++	 * The SDX55M firmware occasionally issues a stray DMA write to
++	 * 0x64100000 (the PCIe config/ECAM window) which the SMMU rejects
++	 * (translation fault) and derails AMSS bring-up.  Give that one IOVA a
++	 * harmless scratch page so the write lands instead of faulting.
++	 */
++	{
++		struct iommu_domain *dom =
++			iommu_get_domain_for_dev(mhi_cntrl->cntrl_dev);
++		dma_addr_t s_iova;
++		void *scratch;
++		phys_addr_t s_phys;
++		int mret;
++
++		if (!dom) {
++			dev_warn(mhi_cntrl->cntrl_dev,
++				 "MHI-SCRATCH: no iommu domain\n");
++		} else if (iommu_iova_to_phys(dom, 0x64100000UL)) {
++			/*
++			 * A probe after a device reset re-runs this init while the
++			 * SMMU still holds the mapping from the previous probe; the
++			 * old scratch page is still valid, so mapping again only
++			 * returns -EEXIST (and the lpae code warns while trying).
++			 * Skipping also avoids leaking a second 64K page per retry.
++			 */
++			dev_info(mhi_cntrl->cntrl_dev,
++				 "MHI-SCRATCH: 0x64100000 already mapped, skip\n");
++		} else if (!(scratch = dma_alloc_coherent(mhi_cntrl->cntrl_dev,
++							  SZ_64K, &s_iova,
++							  GFP_KERNEL))) {
++			dev_warn(mhi_cntrl->cntrl_dev,
++				 "MHI-SCRATCH: scratch alloc failed\n");
++		} else if (!(s_phys = iommu_iova_to_phys(dom, s_iova))) {
++			dev_warn(mhi_cntrl->cntrl_dev,
++				 "MHI-SCRATCH: no phys for 0x%llx\n",
++				 (unsigned long long)s_iova);
++		} else {
++			mret = iommu_map(dom, 0x64100000UL, s_phys, SZ_64K,
++					 IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
++			dev_info(mhi_cntrl->cntrl_dev,
++				 "MHI-SCRATCH: map 0x64100000 -> phys 0x%llx ret=%d\n",
++				 (unsigned long long)s_phys, mret);
++		}
++	}
++
+ 	return 0;
+ 
+ error_alloc_cmd:
+@@ -677,6 +738,10 @@ int mhi_init_chan_ctxt(struct mhi_controller *mhi_cntrl,
+ 	chan_ctxt->rp = chan_ctxt->wp = chan_ctxt->rbase;
+ 	chan_ctxt->rlen = cpu_to_le64(tre_ring->len);
+ 	tre_ring->ctxt_wp = &chan_ctxt->wp;
++	dev_info(mhi_cntrl->cntrl_dev,
++		 "MHI-DBG chan%u tre_ring iova=0x%llx len=%zu\n",
++		 mhi_chan->chan, (unsigned long long)tre_ring->iommu_base,
++		 tre_ring->len);
+ 
+ 	tre_ring->rp = tre_ring->wp = tre_ring->base;
+ 	buf_ring->rp = buf_ring->wp = buf_ring->base;

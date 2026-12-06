@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""lmi-at - talk to the AT broker (lmi-atd).
+
+    lmi-at 'AT+CSQ'              run one command, print the response lines
+    lmi-at --json 'AT+CSQ'       print the raw JSON reply
+    lmi-at --timeout 20 'AT+CGMR'
+    lmi-at --force 'AT+CFUN=0'   bypass the deny list (root only; the boot
+                                 script needs this for the CFUN=0/1 RF cycle)
+    lmi-at status                broker / port state
+    lmi-at monitor               print unsolicited results as they arrive
+    lmi-at --batch seq.json      run a JSON list of steps atomically
+
+Exit status: 0 when the modem answered OK, 1 otherwise (2 for usage errors).
+"""
+
+import json
+import os
+import socket
+import sys
+import time
+
+SOCK = os.environ.get("LMI_AT_SOCK", "/run/lmi-at.sock")
+
+
+def call(req, timeout=60.0):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.connect(SOCK)
+    s.sendall((json.dumps(req) + "\n").encode())
+    buf = b""
+    while not buf.endswith(b"\n"):
+        d = s.recv(65536)
+        if not d:
+            break
+        buf += d
+    s.close()
+    return json.loads(buf.decode())
+
+
+def usage():
+    sys.stderr.write(__doc__)
+    return 2
+
+
+def main(argv):
+    args = argv[1:]
+    as_json = False
+    timeout = 10.0
+    batch = None
+    force = False
+    while args and args[0].startswith("-"):
+        a = args.pop(0)
+        if a == "--json":
+            as_json = True
+        elif a == "--force":
+            force = True
+        elif a == "--timeout":
+            timeout = float(args.pop(0))
+        elif a == "--batch":
+            batch = args.pop(0) if args else "-"
+        elif a in ("-h", "--help"):
+            return usage()
+        else:
+            return usage()
+
+    if not args and batch is None:
+        return usage()
+
+    cmd = args[0] if args else None
+
+    if cmd == "status":
+        try:
+            st = call({"op": "status"}, 5)
+        except OSError as e:
+            print("lmi-atd 未运行: %s" % e, file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps(st, ensure_ascii=False))
+        else:
+            print("dev=%s alive=%s busy=%s queued=%d subs=%d pty=%s" % (
+                st.get("dev"), st.get("alive"), st.get("busy"),
+                st.get("queued", 0), st.get("subscribers", 0), st.get("pty")))
+            s = st.get("stats") or {}
+            print("tx=%s rx=%s urc=%s timeouts=%s reopens=%s busy=%s" % (
+                s.get("tx"), s.get("rx"), s.get("urc"), s.get("timeouts"),
+                s.get("reopens"), s.get("busy")))
+        return 0 if st.get("alive") else 1
+
+    if cmd == "monitor":
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(SOCK)
+        s.sendall(b'{"op":"subscribe"}\n')
+        f = s.makefile("r")
+        try:
+            for line in f:
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if "urc" in msg:
+                    print(msg["urc"], flush=True)
+        except KeyboardInterrupt:
+            pass
+        return 0
+
+    if batch is not None:
+        try:
+            if batch == "-":
+                steps = json.load(sys.stdin)
+            else:
+                with open(batch) as fh:
+                    steps = json.load(fh)
+        except (OSError, ValueError) as e:
+            print("batch 读取失败: %s" % e, file=sys.stderr)
+            return 2
+        req = {"op": "batch", "steps": steps}
+    else:
+        req = {"op": "at", "cmd": cmd, "timeout": timeout}
+    if force:
+        req["force"] = True
+
+    try:
+        res = call(req, timeout * len(req.get("steps", [1])) + 30)
+    except OSError as e:
+        print("lmi-atd 未运行: %s" % e, file=sys.stderr)
+        return 1
+
+    # "busy" only means the queue was full or a long command was running;
+    # a short retry is enough for the common burst case.
+    tries = 0
+    while res.get("error") == "busy" and tries < 3:
+        tries += 1
+        time.sleep(0.3 * tries)
+        try:
+            res = call(req, timeout * len(req.get("steps", [1])) + 30)
+        except OSError as e:
+            print("lmi-atd 未运行: %s" % e, file=sys.stderr)
+            return 1
+
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+
+    if "results" in res:
+        for r in res["results"]:
+            print("-- %s" % r.get("cmd"))
+            for line in r.get("lines") or []:
+                if line:
+                    print(line)
+        return 0 if res.get("ok") else 1
+
+    for line in res.get("lines") or []:
+        if line:
+            print(line)
+    if res.get("error"):
+        print("error: %s" % res["error"], file=sys.stderr)
+    return 0 if res.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

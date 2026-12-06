@@ -1,0 +1,51 @@
+# 外挂 SDX55 / SDX55M 需要的内核配置（SM8250，MHI over PCIe）
+#
+# 合并进你的设备 defconfig 或 config fragment。这里只放「换板子也成立」的项，
+# 设备专有的部分在 devices/<name>/ 下（lmi 的完整 config 是
+# kernel/configs/devices/lmi/m1.config，可直接对照）。
+#
+# 来源：从 m1.config 里筛出来的模组相关项。
+
+# --- PCIe 控制器与电源时序 ---
+CONFIG_PCIEPORTBUS=y
+CONFIG_PCIE_QCOM=y
+CONFIG_POWER_SEQUENCING=y
+CONFIG_POWER_SEQUENCING_QCOM_WCN=y
+CONFIG_PCI_PWRCTRL=y
+CONFIG_PCI_PWRCTRL_PWRSEQ=y
+
+# --- MHI ---
+CONFIG_MHI_BUS=y
+CONFIG_MHI_BUS_PCI_GENERIC=y
+CONFIG_MHI_BUS_DEBUG=y
+CONFIG_MHI_SAHARA_DIAG=y
+CONFIG_MHI_NET=y
+
+# --- WWAN / QMI ---
+# WWAN 依赖 GNSS 关闭或内建。不用 GNSS 的板子直接关掉最省事。
+# CONFIG_GNSS is not set
+CONFIG_WWAN=y
+CONFIG_MHI_WWAN_CTRL=y
+# 数据面走 mhi_net 的 IP_HW0，不需要 MBIM 通道。
+# CONFIG_MHI_WWAN_MBIM is not set
+CONFIG_RMNET=y
+CONFIG_QCOM_QMI_HELPERS=y
+CONFIG_QCOM_PD_MAPPER=y
+
+# --- QRTR（QMI 的传输层）---
+CONFIG_QRTR=y
+CONFIG_QRTR_SMD=y
+CONFIG_QRTR_MHI=y
+CONFIG_QRTR_TUN=y
+
+# --- AT 中继用的虚拟 tty 对 ---
+# ModemManager 只枚举 udev 里的真实 tty，PTY 看不见；dummy_hcd + acm 造一对
+# ttyGS <-> ttyACM，中继读写 gadget 侧，MM 打开主机侧。
+# 没有这两项时 lmi-at-tty.sh 直接退出 0，中继回落 PTY，短信不受影响。
+CONFIG_USB_DUMMY_HCD=m
+CONFIG_USB_ACM=m
+
+# --- 没有启用的 ---
+# IPA/GSI（kernel/patches/common/0002）是实验分支：数据面实际走 mhi_net 的
+# QMAP，不经过 IPA offload，所以 m1.config 里 CONFIG_QCOM_IPA 没有打开。
+# 要用 IPA 做硬件加速时再单独评估。

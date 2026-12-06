@@ -1,0 +1,2036 @@
+diff --git a/lmi/scripts/build-kernel.sh b/lmi/scripts/build-kernel.sh
+new file mode 100755
+index 000000000000..d6714263b7e5
+--- /dev/null
++++ b/lmi/scripts/build-kernel.sh
+@@ -0,0 +1,115 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
++KERNEL_PROFILE=${KERNEL_PROFILE:-debug}
++JOBS=${JOBS:-$(nproc)}
++DTS="arch/arm64/boot/dts/qcom/sm8250-xiaomi-lmi.dts"
++BASE_CONFIG_FRAGMENT="$REPO_DIR/lmi/configs/m1.config"
++
++case "$KERNEL_PROFILE" in
++  debug)
++    OUT_DIR=${OUT_DIR:-"$REPO_DIR/out/m1"}
++    CONFIG_FRAGMENTS=("$BASE_CONFIG_FRAGMENT")
++    ;;
++  release)
++    OUT_DIR=${OUT_DIR:-"$REPO_DIR/out/m1-release"}
++    CONFIG_FRAGMENTS=("$BASE_CONFIG_FRAGMENT" "$REPO_DIR/lmi/configs/m1-release.config")
++    ;;
++  suspend-debug)
++    OUT_DIR=${OUT_DIR:-"$REPO_DIR/out/m1-suspend-debug"}
++    CONFIG_FRAGMENTS=("$BASE_CONFIG_FRAGMENT" "$REPO_DIR/lmi/configs/m1-release.config" "$REPO_DIR/lmi/configs/m1-suspend-debug.config")
++    ;;
++  waydroid)
++    OUT_DIR=${OUT_DIR:-"$REPO_DIR/out/m1-release-waydroid"}
++    CONFIG_FRAGMENTS=("$BASE_CONFIG_FRAGMENT" "$REPO_DIR/lmi/configs/m1-release.config" "$REPO_DIR/lmi/configs/m1-waydroid.config")
++    ;;
++  *)
++    printf 'unknown KERNEL_PROFILE: %s\n' "$KERNEL_PROFILE" >&2
++    exit 2
++    ;;
++esac
++
++DTB="$OUT_DIR/arch/arm64/boot/dts/qcom/sm8250-xiaomi-lmi.dtb"
++
++if [ ! -f "$REPO_DIR/Makefile" ] || [ ! -d "$REPO_DIR/scripts/kconfig" ]; then
++  cat >&2 <<'EOF'
++Populate this repository with the pinned latest LTS Linux source before building.
++Keep the lmi files in place, then rerun lmi/scripts/build-kernel.sh.
++EOF
++  exit 2
++fi
++
++if [ ! -f "$REPO_DIR/$DTS" ]; then
++  printf 'missing DTS: %s\n' "$REPO_DIR/$DTS" >&2
++  exit 1
++fi
++
++for CONFIG_FRAGMENT in "${CONFIG_FRAGMENTS[@]}"; do
++  if [ ! -f "$CONFIG_FRAGMENT" ]; then
++    printf 'missing config fragment: %s\n' "$CONFIG_FRAGMENT" >&2
++    exit 1
++  fi
++done
++
++mkdir -p "$OUT_DIR"
++
++printf 'profile=%s\n' "$KERNEL_PROFILE"
++printf 'out=%s\n' "$OUT_DIR"
++
++make -C "$REPO_DIR" O="$OUT_DIR" ARCH=arm64 LLVM=1 defconfig
++
++if [ -x "$REPO_DIR/scripts/kconfig/merge_config.sh" ]; then
++  "$REPO_DIR/scripts/kconfig/merge_config.sh" -m -O "$OUT_DIR" "$OUT_DIR/.config" "${CONFIG_FRAGMENTS[@]}"
++else
++  for CONFIG_FRAGMENT in "${CONFIG_FRAGMENTS[@]}"; do
++    cat "$CONFIG_FRAGMENT" >>"$OUT_DIR/.config"
++  done
++fi
++
++make -C "$REPO_DIR" O="$OUT_DIR" ARCH=arm64 LLVM=1 olddefconfig
++make -C "$REPO_DIR" O="$OUT_DIR" ARCH=arm64 LLVM=1 -j"$JOBS" Image.gz qcom/sm8250-xiaomi-lmi.dtb
++
++if [ ! -f "$DTB" ]; then
++  printf 'expected DTB was not produced: %s\n' "$DTB" >&2
++  exit 1
++fi
++
++printf 'kernel=%s\n' "$OUT_DIR/arch/arm64/boot/Image.gz"
++printf 'dtb=%s\n' "$DTB"
++
++# --- kernel modules: build + stage (+ optional deploy to target) ---
++#   WITH_MODULES=1     build modules & refresh staging tree   (default: 1)
++#   DEPLOY_MODULES=1   rsync staging -> $DEPLOY_HOST:/lib/modules + depmod
++#                      (default: release=1, other profiles=0)
++#   DEPLOY_HOST=lmi    target ssh host alias                  (default: lmi)
++WITH_MODULES=${WITH_MODULES:-1}
++if [ "$KERNEL_PROFILE" = "release" ]; then
++  DEPLOY_MODULES=${DEPLOY_MODULES:-1}
++else
++  DEPLOY_MODULES=${DEPLOY_MODULES:-0}
++fi
++DEPLOY_HOST=${DEPLOY_HOST:-lmi}
++KREL=$(cat "$OUT_DIR/include/config/kernel.release")
++
++if [ "$WITH_MODULES" = "1" ]; then
++  make -C "$REPO_DIR" O="$OUT_DIR" ARCH=arm64 LLVM=1 -j"$JOBS" modules
++  rm -rf "$OUT_DIR/modules-stage/lib/modules/$KREL"
++  make -C "$REPO_DIR" O="$OUT_DIR" ARCH=arm64 LLVM=1 \
++       modules_install INSTALL_MOD_PATH="$OUT_DIR/modules-stage"
++  printf 'modules=%s (%s built)\n' \
++    "$OUT_DIR/modules-stage/lib/modules/$KREL" \
++    "$(find "$OUT_DIR/modules-stage/lib/modules/$KREL" -name '*.ko' | wc -l)"
++fi
++
++if [ "$DEPLOY_MODULES" = "1" ] && [ -d "$OUT_DIR/modules-stage/lib/modules/$KREL" ]; then
++  printf 'deploy: modules -> %s:/lib/modules/%s\n' "$DEPLOY_HOST" "$KREL"
++  if rsync -rltz --chown=root:root --exclude build --delete \
++       "$OUT_DIR/modules-stage/lib/modules/$KREL/" \
++       "$DEPLOY_HOST:/lib/modules/$KREL/"; then
++    ssh "$DEPLOY_HOST" "depmod $KREL" || printf 'WARN: remote depmod failed\n' >&2
++    printf 'deploy=ok\n'
++  else
++    printf 'WARN: module deploy failed (device offline?) - rerun the deploy step later\n' >&2
++  fi
++fi
+diff --git a/lmi/scripts/lmi-sahara-image34-loader.py b/lmi/scripts/lmi-sahara-image34-loader.py
+new file mode 100755
+index 000000000000..1348f7b935b2
+--- /dev/null
++++ b/lmi/scripts/lmi-sahara-image34-loader.py
+@@ -0,0 +1,227 @@
++#!/usr/bin/env python3
++import argparse
++import os
++import select
++import struct
++import sys
++import time
++
++CMD_HELLO = 1
++CMD_HELLO_RESP = 2
++CMD_READ_DATA = 3
++CMD_END_OF_IMAGE = 4
++CMD_DONE = 5
++CMD_DONE_RESP = 6
++CMD_RESET = 7
++CMD_READY = 0x0B
++CMD_SWITCH_MODE = 0x0C
++
++SAHARA_HELLO_LEN = 48
++SAHARA_READ_DATA_LEN = 20
++SAHARA_END_OF_IMAGE_LEN = 16
++IMAGE_MDMDDR = 34
++
++
++def log(tag, message=""):
++    print(f"[{time.strftime('%H:%M:%S')}] [{tag}] {message}", flush=True)
++
++
++def unpack_words(data):
++    count = len(data) // 4
++    if count == 0:
++        return ()
++    return struct.unpack(f"<{count}I", data[:count * 4])
++
++
++def dump_packet(tag, data):
++    words = unpack_words(data)
++    log(tag, f"bytes={len(data)} words=" + " ".join(str(word) for word in words))
++    return words
++
++
++def write_all(fd, data, label):
++    written = 0
++    while written < len(data):
++        chunk = os.write(fd, data[written:])
++        if chunk <= 0:
++            raise OSError(f"short write while sending {label}")
++        written += chunk
++    log(f"wrote_{label}", f"bytes={len(data)}")
++
++
++def read_exact_at(path, offset, length):
++    if offset < 0 or length < 0:
++        raise ValueError(f"invalid read offset={offset} length={length}")
++
++    flags = os.O_RDONLY
++    if hasattr(os, "O_CLOEXEC"):
++        flags |= os.O_CLOEXEC
++
++    fd = os.open(path, flags)
++    try:
++        data = os.pread(fd, length, offset)
++    finally:
++        os.close(fd)
++
++    if len(data) != length:
++        raise EOFError(f"short read from {path}: offset={offset} length={length} got={len(data)}")
++    return data
++
++
++def send_hello_resp(fd, words, args):
++    version = words[2]
++    compatible = args.compat if args.compat is not None else words[3]
++    mode = args.mode
++    resp = struct.pack(
++        "<12I",
++        CMD_HELLO_RESP,
++        SAHARA_HELLO_LEN,
++        version,
++        compatible,
++        0,
++        mode,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++    )
++    dump_packet("hello_resp", resp)
++    write_all(fd, resp, "hello_resp")
++
++
++def send_done(fd):
++    resp = struct.pack("<2I", CMD_DONE, 8)
++    dump_packet("done", resp)
++    write_all(fd, resp, "done")
++
++
++def handle_read_data(fd, words, args):
++    image, offset, length = words[2], words[3], words[4]
++    log("read_data", f"image={image} offset={offset} length={length}")
++
++    if image != IMAGE_MDMDDR:
++        return f"stop_unhandled_image_{image}"
++    if length > args.max_chunk:
++        return f"stop_read_too_large_{length}"
++
++    try:
++        payload = read_exact_at(args.image34, offset, length)
++    except Exception as exc:
++        log("image34_read_error", str(exc))
++        return "stop_image34_read_error"
++
++    write_all(fd, payload, "image34_payload")
++    return "progress"
++
++
++def run_session(fd, args, observe_only=False):
++    active_image = None
++    packet_index = 1
++    deadline = time.monotonic() + args.hold_after_done if observe_only else None
++
++    while True:
++        if deadline is None:
++            timeout = args.timeout
++        else:
++            timeout = max(0.0, min(args.timeout, deadline - time.monotonic()))
++            if timeout == 0.0:
++                return "post_done_observe_done"
++
++        ready, _, _ = select.select([fd], [], [], timeout)
++        if not ready:
++            return "timeout" if deadline is None else "post_done_observe_done"
++
++        try:
++            data = os.read(fd, args.read_size)
++        except BlockingIOError:
++            continue
++        except Exception as exc:
++            log("read_error", str(exc))
++            return "read_error"
++
++        if not data:
++            return "eof"
++
++        tag = "post_done_packet" if observe_only else "packet"
++        words = dump_packet(f"{tag}{packet_index}", data)
++        packet_index += 1
++        if len(words) < 2:
++            continue
++
++        cmd, pkt_len = words[0], words[1]
++        if cmd == CMD_HELLO and pkt_len == SAHARA_HELLO_LEN and len(words) >= 6:
++            send_hello_resp(fd, words, args)
++            continue
++
++        if cmd == CMD_READ_DATA and pkt_len == SAHARA_READ_DATA_LEN and len(words) >= 5:
++            result = handle_read_data(fd, words, args)
++            if result != "progress":
++                return result
++            active_image = words[2]
++            continue
++
++        if cmd == CMD_END_OF_IMAGE and pkt_len == SAHARA_END_OF_IMAGE_LEN and len(words) >= 4:
++            image, status = words[2], words[3]
++            log("end_of_image", f"image={image} status={status}")
++            if active_image is not None and image != active_image:
++                return f"stop_end_image_mismatch_active_{active_image}_got_{image}"
++            if image != IMAGE_MDMDDR:
++                return f"stop_end_unhandled_image_{image}"
++            if status != 0:
++                return f"stop_end_status_{status}"
++            send_done(fd)
++            if args.hold_after_done > 0 and not observe_only:
++                return run_session(fd, args, observe_only=True)
++            return "done_sent"
++
++        if cmd == CMD_DONE_RESP:
++            log("done_resp", "continue")
++            continue
++
++        if cmd in (CMD_RESET, CMD_READY, CMD_SWITCH_MODE):
++            log("control_packet", f"cmd={cmd} pkt_len={pkt_len}")
++            continue
++
++        return f"stop_unknown_cmd_{cmd}_len_{pkt_len}"
++
++
++def parse_args():
++    parser = argparse.ArgumentParser(description="Minimal read-only Sahara image 34 loader for lmi SDX55M diagnostics")
++    parser.add_argument("--dev", default="/dev/mhi_sahara0")
++    parser.add_argument("--image34", default="/dev/disk/by-partlabel/mdmddr")
++    parser.add_argument("--compat", type=int, default=None)
++    parser.add_argument("--mode", type=int, default=0)
++    parser.add_argument("--max-chunk", type=int, default=0x8000)
++    parser.add_argument("--read-size", type=int, default=0x8000)
++    parser.add_argument("--timeout", type=float, default=30.0)
++    parser.add_argument("--hold-after-done", type=float, default=30.0)
++    return parser.parse_args()
++
++
++def main():
++    args = parse_args()
++    log("start", f"device={args.dev} image34={args.image34} mode={args.mode} max_chunk={args.max_chunk}")
++
++    flags = os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK
++    if hasattr(os, "O_CLOEXEC"):
++        flags |= os.O_CLOEXEC
++
++    try:
++        fd = os.open(args.dev, flags)
++    except Exception as exc:
++        log("open_failed", str(exc))
++        return 1
++
++    try:
++        result = run_session(fd, args)
++        log("result", result)
++        return 0 if result in ("done_sent", "post_done_observe_done") else 2
++    finally:
++        os.close(fd)
++        log("closed", args.dev)
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/lmi/scripts/lmi-sahara-loader.py b/lmi/scripts/lmi-sahara-loader.py
+new file mode 100755
+index 000000000000..f082ee0290b5
+--- /dev/null
++++ b/lmi/scripts/lmi-sahara-loader.py
+@@ -0,0 +1,1565 @@
++#!/usr/bin/env python3
++import argparse
++import errno
++import fcntl
++import glob
++import hashlib
++import os
++import select
++import stat
++import struct
++import sys
++import time
++
++CMD_HELLO = 1
++CMD_HELLO_RESP = 2
++CMD_READ_DATA = 3
++CMD_END_OF_IMAGE = 4
++
++# A single write() may not exceed (ring elements - 1) MTUs, which is 127 * 32 KiB
++# on this device. 2 MiB leaves room for descriptors still in flight.
++WRITE_SLICE_DEFAULT = 2 * 1024 * 1024
++CMD_DONE = 5
++CMD_DONE_RESP = 6
++CMD_RESET = 7
++CMD_READY = 0x0B
++CMD_SWITCH_MODE = 0x0C
++CMD_EXEC = 0x0D
++CMD_EXEC_RESP = 0x0E
++CMD_EXEC_DATA = 0x0F
++SAHARA_HELLO_LEN = 48
++SAHARA_MODE_IMAGE_TX_PENDING = 0
++SAHARA_MODE_IMAGE_TX_COMPLETE = 1
++
++# Highest (offset + length) the device has ever asked for, per image. The last
++# READ_DATA of an image ends exactly at its size, so this is the image size
++# without having to consult the FAT or the local firmware tree.
++SEEN_IMAGE_SIZE = {}
++
++IMAGE_PATHS = {
++    6: "image/sdx55m/apps.mbn",
++    8: "image/sdx55m/qdsp6sw.mbn",
++    16: "image/sdx55m/efs1.bin",
++    17: "image/sdx55m/efs2.bin",
++    20: "image/sdx55m/efs3.bin",
++    21: "image/sdx55m/sbl1.mbn",
++    23: "image/sdx55m/aop.mbn",
++    25: "image/sdx55m/tz.mbn",
++    29: "image/sdx55m/acdb.mbn",
++    33: "image/sdx55m/hyp.mbn",
++    34: "image/sdx55m/mdmddr.mbn",
++    36: "image/sdx55m/multi_image_qti.mbn",
++    37: "image/sdx55m/multi_image.mbn",
++    38: "image/sdx55m/xbl_cfg.elf",
++    40: "image/sdx55m/apdp.mbn",
++    41: "image/sdx55m/devcfg.mbn",
++    42: "image/sdx55m/sec.elf",
++}
++
++# These are the only firmware names accepted from the local Linux staging
++# directory. Keep this list aligned with IMAGE_PATHS; do not accept arbitrary
++# Sahara-requested paths from the modem.
++LOCAL_FIRMWARE_NAMES = {
++    image: path.rsplit("/", 1)[-1] for image, path in IMAGE_PATHS.items()
++}
++
++
++def now():
++    # Milliseconds matter here: the metric this experiment is judged on is the
++    # TX->RX gap per packet, and whole seconds cannot resolve it.
++    stamp = time.time()
++    return time.strftime("%H:%M:%S", time.localtime(stamp)) + \
++        f".{int(stamp * 1000) % 1000:03d}"
++
++
++LOG_STREAM = None
++
++
++def log(tag, msg):
++    line = f"[{now()}] {tag}: {msg}"
++    if LOG_STREAM is not None:
++        # Writing to a local file keeps the Sahara round trip out of the SSH pipe.
++        LOG_STREAM.write(line + "\n")
++        return
++    print(line, flush=True)
++
++
++def read_diag_state(args):
++    if not args.diag_state_path:
++        return None
++    paths = sorted(glob.glob(args.diag_state_path))
++    if not paths and not glob.has_magic(args.diag_state_path):
++        paths = [args.diag_state_path]
++    for path in paths:
++        try:
++            with open(path, "r", encoding="utf-8") as file:
++                return path, file.read().strip()
++        except OSError:
++            continue
++    return None
++
++
++def log_diag_state(args, stage):
++    state = read_diag_state(args)
++    if state:
++        path, text = state
++        log("diag_state", f"{stage} {path}: {text}")
++
++
++def write_esoc_notify(args, value, stage):
++    if not args.esoc_notify_path:
++        return
++    paths = sorted(glob.glob(args.esoc_notify_path))
++    if not paths and not glob.has_magic(args.esoc_notify_path):
++        paths = [args.esoc_notify_path]
++    for path in paths:
++        try:
++            with open(path, "w", encoding="utf-8") as file:
++                file.write(value + "\n")
++            log("esoc_notify", f"{stage} {path}: {value}")
++            return
++        except OSError as exc:
++            log("esoc_notify_error", f"{stage} {path}: {exc}")
++    log("esoc_notify_error", f"{stage} no_path pattern={args.esoc_notify_path}")
++
++
++def u16(buf, off):
++    return struct.unpack_from("<H", buf, off)[0]
++
++
++def u32(buf, off):
++    return struct.unpack_from("<I", buf, off)[0]
++
++
++class FatEntry:
++    def __init__(self, name, short_name, attr, cluster, size):
++        self.name = name
++        self.short_name = short_name
++        self.attr = attr
++        self.cluster = cluster
++        self.size = size
++
++    @property
++    def is_dir(self):
++        return bool(self.attr & 0x10)
++
++
++class Fat16:
++    def __init__(self, path):
++        flags = os.O_RDONLY
++        if hasattr(os, "O_CLOEXEC"):
++            flags |= os.O_CLOEXEC
++        self.fd = os.open(path, flags)
++        self.path = path
++        bpb = os.pread(self.fd, 512, 0)
++        if len(bpb) < 64:
++            raise RuntimeError("short FAT BPB")
++        self.bytes_per_sector = u16(bpb, 11)
++        self.sectors_per_cluster = bpb[13]
++        self.reserved_sectors = u16(bpb, 14)
++        self.num_fats = bpb[16]
++        self.root_entries = u16(bpb, 17)
++        self.total_sectors = u16(bpb, 19) or u32(bpb, 32)
++        self.sectors_per_fat = u16(bpb, 22)
++        if self.bytes_per_sector == 0 or self.sectors_per_cluster == 0 or self.sectors_per_fat == 0:
++            raise RuntimeError("invalid FAT16 geometry")
++        self.cluster_size = self.bytes_per_sector * self.sectors_per_cluster
++        self.fat_offset = self.reserved_sectors * self.bytes_per_sector
++        root_dir_sectors = ((self.root_entries * 32) + (self.bytes_per_sector - 1)) // self.bytes_per_sector
++        self.root_offset = (self.reserved_sectors + self.num_fats * self.sectors_per_fat) * self.bytes_per_sector
++        self.root_size = self.root_entries * 32
++        self.data_offset = self.root_offset + root_dir_sectors * self.bytes_per_sector
++        self.entry_cache = {}
++        self.chain_cache = {}
++        log("fat", f"opened {path} cluster_size={self.cluster_size} root_entries={self.root_entries}")
++
++    def close(self):
++        os.close(self.fd)
++
++    def fat_next(self, cluster):
++        return u16(os.pread(self.fd, 2, self.fat_offset + cluster * 2), 0)
++
++    def cluster_offset(self, cluster):
++        if cluster < 2:
++            raise RuntimeError(f"invalid cluster {cluster}")
++        return self.data_offset + (cluster - 2) * self.cluster_size
++
++    def cluster_chain(self, first_cluster):
++        if first_cluster in self.chain_cache:
++            return self.chain_cache[first_cluster]
++        chain = []
++        seen = set()
++        cluster = first_cluster
++        while 2 <= cluster < 0xFFF8:
++            if cluster in seen:
++                raise RuntimeError(f"FAT loop at cluster {cluster}")
++            seen.add(cluster)
++            chain.append(cluster)
++            cluster = self.fat_next(cluster)
++        self.chain_cache[first_cluster] = chain
++        return chain
++
++    def read_cluster_chain(self, first_cluster):
++        chunks = []
++        for cluster in self.cluster_chain(first_cluster):
++            chunks.append(os.pread(self.fd, self.cluster_size, self.cluster_offset(cluster)))
++        return b"".join(chunks)
++
++    def lfn_text(self, entry):
++        raw = entry[1:11] + entry[14:26] + entry[28:32]
++        chars = []
++        for i in range(0, len(raw), 2):
++            code = u16(raw, i)
++            if code in (0x0000, 0xFFFF):
++                break
++            chars.append(chr(code))
++        return "".join(chars)
++
++    def short_name(self, entry):
++        name = entry[0:8].decode("ascii", "ignore").rstrip()
++        ext = entry[8:11].decode("ascii", "ignore").rstrip()
++        if ext:
++            return f"{name}.{ext}"
++        return name
++
++    def parse_dir(self, data):
++        entries = []
++        lfn_parts = []
++        for off in range(0, len(data), 32):
++            entry = data[off:off + 32]
++            if len(entry) < 32:
++                break
++            first = entry[0]
++            if first == 0x00:
++                break
++            if first == 0xE5:
++                lfn_parts = []
++                continue
++            attr = entry[11]
++            if attr == 0x0F:
++                seq = entry[0] & 0x1F
++                lfn_parts.append((seq, self.lfn_text(entry)))
++                continue
++            short = self.short_name(entry)
++            if short in (".", ".."):
++                lfn_parts = []
++                continue
++            if lfn_parts:
++                name = "".join(part for _, part in sorted(lfn_parts, key=lambda item: item[0]))
++            else:
++                name = short
++            cluster = u16(entry, 26)
++            size = u32(entry, 28)
++            entries.append(FatEntry(name, short, attr, cluster, size))
++            lfn_parts = []
++        return entries
++
++    def entries_for_dir(self, entry):
++        if entry is None:
++            return self.parse_dir(os.pread(self.fd, self.root_size, self.root_offset))
++        if not entry.is_dir:
++            raise RuntimeError(f"not a directory: {entry.name}")
++        return self.parse_dir(self.read_cluster_chain(entry.cluster))
++
++    def find_child(self, parent, name):
++        target = name.lower()
++        for entry in self.entries_for_dir(parent):
++            if entry.name.lower() == target or entry.short_name.lower() == target:
++                return entry
++        raise FileNotFoundError(name)
++
++    def resolve(self, path):
++        key = path.lower().strip("/")
++        if key in self.entry_cache:
++            return self.entry_cache[key]
++        parent = None
++        entry = None
++        for part in key.split("/"):
++            entry = self.find_child(parent, part)
++            parent = entry
++        self.entry_cache[key] = entry
++        return entry
++
++    def iter_range(self, path, offset, length, chunk_size):
++        entry = self.resolve(path)
++        if entry.is_dir:
++            raise RuntimeError(f"requested directory {path}")
++        if offset < 0 or length < 0 or offset + length > entry.size:
++            raise EOFError(f"range outside {path}: offset={offset} length={length} size={entry.size}")
++        remaining = length
++        absolute = offset
++        chain = self.cluster_chain(entry.cluster)
++        while remaining:
++            cluster_index = absolute // self.cluster_size
++            if cluster_index >= len(chain):
++                raise EOFError(f"cluster outside {path}: offset={absolute}")
++            cluster = chain[cluster_index]
++            cluster_off = absolute % self.cluster_size
++            take = min(remaining, self.cluster_size - cluster_off, chunk_size)
++            data = os.pread(self.fd, take, self.cluster_offset(cluster) + cluster_off)
++            if len(data) != take:
++                raise EOFError(f"short FAT read {path}: requested={take} got={len(data)}")
++            yield data
++            absolute += take
++            remaining -= take
++
++    def file_size(self, path):
++        return self.resolve(path).size
++
++
++def pack_words(data):
++    padded = data + b"\x00" * ((4 - len(data) % 4) % 4)
++    return list(struct.unpack("<" + "I" * (len(padded) // 4), padded))
++
++
++def write_all(fd, data, label, timeout):
++    view = memoryview(data)
++    done = 0
++    while done < len(view):
++        try:
++            n = os.write(fd, view[done:])
++        except BlockingIOError:
++            _, writable, _ = select.select([], [fd], [], timeout)
++            if not writable:
++                raise TimeoutError(f"write timeout for {label}")
++            continue
++        except OSError as exc:
++            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
++                _, writable, _ = select.select([], [fd], [], timeout)
++                if not writable:
++                    raise TimeoutError(f"write timeout for {label}")
++                continue
++            raise
++        if n == 0:
++            raise RuntimeError(f"zero-byte write for {label}")
++        done += n
++
++
++def write_grouped_chunks(fd, chunks_iter, label, timeout, slice_size=None):
++    """
++    Feed one Sahara READ_DATA answer to the device.
++
++    The UL ring only holds (elements - 1) descriptors, so a single write() cannot
++    carry more than that many MTUs: the driver rejects anything larger with
++    EMSGSIZE. qdsp6sw.mbn arrives as one 84 MB READ_DATA, so the payload has to
++    go out in slices instead of one joined buffer.
++    """
++    if slice_size is None:
++        slice_size = WRITE_SLICE_DEFAULT
++    total = 0
++    count = 0
++    batch = []
++    batch_len = 0
++    for chunk in chunks_iter:
++        batch.append(chunk)
++        batch_len += len(chunk)
++        total += len(chunk)
++        count += 1
++        if batch_len >= slice_size:
++            write_all(fd, b"".join(batch), label, timeout)
++            batch = []
++            batch_len = 0
++    if batch:
++        write_all(fd, b"".join(batch), label, timeout)
++    return total, count
++
++
++def send_hello_resp(fd, words, args, mode_override=None):
++    version = words[2] if len(words) > 2 else 2
++    compatible = words[3] if len(words) > 3 else 1
++    target_mode = words[5] if len(words) > 5 else 0
++    mode = mode_override if mode_override is not None else target_mode if args.echo_hello_mode else args.hello_mode
++    resp = struct.pack("<12I", CMD_HELLO_RESP, SAHARA_HELLO_LEN, version, compatible, 0, mode, 0, 0, 0, 0, 0, 0)
++    if args.hello_resp_delay > 0:
++        log("tx_delay", f"HELLO_RESP delay={args.hello_resp_delay}")
++        time.sleep(args.hello_resp_delay)
++    write_all(fd, resp, "hello_resp", args.write_timeout)
++    override = " override=1" if mode_override is not None else ""
++    log("tx", f"HELLO_RESP version={version} compatible={compatible} target_mode={target_mode} mode={mode}{override}")
++
++
++def send_done(fd, timeout):
++    write_all(fd, struct.pack("<2I", CMD_DONE, 8), "done", timeout)
++    log("tx", "DONE")
++
++
++def read_exact(fd, length, label, args):
++    chunks = []
++    remaining = length
++    while remaining:
++        readable, _, _ = select.select([fd], [], [], args.command_timeout)
++        if not readable:
++            raise TimeoutError(f"read timeout for {label}")
++        try:
++            chunk = os.read(fd, min(args.read_size, remaining))
++        except BlockingIOError:
++            continue
++        except OSError as exc:
++            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
++                continue
++            raise
++        if not chunk:
++            raise RuntimeError(f"eof while reading {label}")
++        chunks.append(chunk)
++        remaining -= len(chunk)
++    return b"".join(chunks)
++
++
++def send_cmd_exec(fd, cmd_id, args):
++    write_all(fd, struct.pack("<3I", CMD_EXEC, 12, cmd_id), f"cmd_exec{cmd_id}", args.write_timeout)
++    log("tx", f"CMD_EXEC id={cmd_id}")
++    response = read_exact(fd, 16, f"cmd_exec_resp{cmd_id}", args)
++    words = pack_words(response)
++    log("rx", f"cmd_exec_resp len={len(response)} words={' '.join(str(x) for x in words[:4])}")
++    if len(words) < 4 or words[0] != CMD_EXEC_RESP or words[1] != 16:
++        raise RuntimeError(f"unexpected CMD_EXEC_RESP for id={cmd_id}: {words[:4]}")
++    if words[2] != cmd_id:
++        raise RuntimeError(f"CMD_EXEC_RESP id mismatch expected={cmd_id} got={words[2]}")
++    length = words[3]
++    if length > args.max_command_response:
++        raise RuntimeError(f"command response too large id={cmd_id} length={length} max={args.max_command_response}")
++    if length == 0:
++        log("cmd_exec_raw", f"id={cmd_id} bytes=0")
++        return 0
++    write_all(fd, struct.pack("<3I", CMD_EXEC_DATA, 12, cmd_id), f"cmd_exec_data{cmd_id}", args.write_timeout)
++    log("tx", f"CMD_EXEC_DATA id={cmd_id} length={length}")
++    payload = read_exact(fd, length, f"cmd_exec_raw{cmd_id}", args)
++    digest = hashlib.sha256(payload).hexdigest()
++    log("cmd_exec_raw", f"id={cmd_id} bytes={len(payload)} sha256={digest} head={payload[:32].hex()}")
++    return len(payload)
++
++
++def handle_cmd_ready(fd, args):
++    queue = getattr(args, "cmd_exec_queue", [])
++    log("ready", f"received READY queued_cmds={len(queue)}")
++    if not queue:
++        log("ready", "no command queued; leaving the device waiting for EXEC")
++        return 0
++    # One command per READY: the device drives the command loop and only
++    # re-arms after it has answered the previous EXEC.
++    cmd_id = queue.pop(0)
++    try:
++        sent = send_cmd_exec(fd, cmd_id, args)
++        args.exec_failed = False
++        return sent
++    except (TimeoutError, RuntimeError, OSError) as exc:
++        # A rejected/unsupported command must not kill the run: log it, close the
++        # session so the device can re-arm, and try the next id on the next READY.
++        log("ready", f"CMD_EXEC id={cmd_id} got no answer: {exc}")
++        args.exec_failed = True
++        return 0
++
++
++def iter_raw_range(path, offset, length, chunk_size):
++    flags = os.O_RDONLY
++    if hasattr(os, "O_CLOEXEC"):
++        flags |= os.O_CLOEXEC
++    fd = os.open(path, flags)
++    try:
++        source_stat = os.fstat(fd)
++        if not (stat.S_ISREG(source_stat.st_mode) or stat.S_ISBLK(source_stat.st_mode)):
++            raise RuntimeError(f"raw source is not a file or block device: {path}")
++        source_size = source_stat.st_size
++        if stat.S_ISBLK(source_stat.st_mode):
++            try:
++                source_size = struct.unpack("Q", fcntl.ioctl(fd, 0x80081272, b"        "))[0]
++            except OSError as exc:
++                raise RuntimeError(f"cannot determine block-device size: {path}: {exc}") from exc
++        if offset < 0 or length < 0 or offset + length > source_size:
++            raise EOFError(
++                f"range outside {path}: offset={offset} length={length} size={source_size}"
++            )
++        remaining = length
++        absolute = offset
++        while remaining:
++            take = min(remaining, chunk_size)
++            data = os.pread(fd, take, absolute)
++            if len(data) != take:
++                raise EOFError(f"short raw read {path}: requested={take} got={len(data)}")
++            yield data
++            absolute += take
++            remaining -= take
++    finally:
++        os.close(fd)
++
++
++def local_image_path(image, args):
++    if args.firmware_dir is None or image not in LOCAL_FIRMWARE_NAMES:
++        return None
++    root = os.path.realpath(args.firmware_dir)
++    path = os.path.join(root, LOCAL_FIRMWARE_NAMES[image])
++    resolved = os.path.realpath(path)
++    if os.path.commonpath((root, resolved)) != root:
++        raise RuntimeError(f"local firmware source escapes firmware directory: {path}")
++    try:
++        source_stat = os.stat(resolved)
++    except OSError:
++        return None
++    if not stat.S_ISREG(source_stat.st_mode):
++        raise RuntimeError(f"local firmware source is not a regular file: {resolved}")
++    if source_stat.st_size == 0:
++        raise RuntimeError(f"local firmware source is empty: {resolved}")
++    return resolved
++
++
++def local_file_size(path):
++    return os.stat(path).st_size
++
++
++def raw_image_path(image, args):
++    if image == 16:
++        return args.image16
++    if image == 17:
++        return args.image17
++    if image == 20:
++        return args.image20
++    if image == 34:
++        return args.image34
++    if image == 40:
++        return args.image40
++    return None
++
++
++def read_keep_prepared(args):
++    if not args.keep_prepared_param:
++        return None
++    try:
++        with open(args.keep_prepared_param, "r", encoding="ascii") as param:
++            return param.read().strip()
++    except OSError as exc:
++        log("keep_prepared", f"read_failed {args.keep_prepared_param}: {exc}")
++        return None
++
++
++def write_keep_prepared(args, value):
++    if not args.keep_prepared_param:
++        return False
++    try:
++        with open(args.keep_prepared_param, "w", encoding="ascii") as param:
++            param.write(f"{value}\n")
++    except OSError as exc:
++        log("keep_prepared", f"write_failed {args.keep_prepared_param}: {exc}")
++        return False
++    log("keep_prepared", f"{args.keep_prepared_param}={value}")
++    return True
++
++
++def enable_keep_prepared(args):
++    return write_keep_prepared(args, "Y")
++
++
++def restore_keep_prepared(args, value):
++    if value is None or not args.keep_prepared_param:
++        return
++    try:
++        write_keep_prepared(args, value)
++    except OSError as exc:
++        log("keep_prepared", f"restore_failed {args.keep_prepared_param}: {exc}")
++
++
++def read_data_filter_matches(option_image, min_offset, image, offset):
++    return option_image >= -1 and (option_image < 0 or option_image == image) and offset >= min_offset
++
++
++def stream_image(fd, fat, image, offset, length, args):
++    started = time.monotonic()
++    try:
++        return _stream_image(fd, fat, image, offset, length, args)
++    finally:
++        elapsed = (time.monotonic() - started) * 1000.0
++        log("tx_time", f"image={image} offset={offset} length={length} took_ms={elapsed:.1f}")
++
++
++def _stream_image(fd, fat, image, offset, length, args):
++    if image not in IMAGE_PATHS:
++        raise RuntimeError(f"unhandled image id {image}")
++    if offset < 0 or length < 0:
++        raise ValueError(f"negative image range image={image} offset={offset} length={length}")
++    SEEN_IMAGE_SIZE[image] = max(SEEN_IMAGE_SIZE.get(image, 0), offset + length)
++    if length > args.max_request:
++        raise RuntimeError(f"request too large image={image} length={length} max={args.max_request}")
++
++    # M165: Android serves image 16/17/20/34/40 straight out of the block
++    # partitions (ks gets them via --partition_path). The matching files in the
++    # firmware package are header stubs: mdmddr.mbn is 40 B with every size
++    # field zero, efs1/2/3.bin are 512 B stubs with payload size 0. Handing the
++    # SBL a stub makes it accept the header, read "payload = 0", and answer
++    # END_OF_IMAGE at once, so it never asks for the real data and never boots.
++    # The partitions therefore have to win over the stubs whenever they exist.
++    raw_path = raw_image_path(image, args)
++    local_path = local_image_path(image, args)
++    if raw_path and os.path.exists(raw_path):
++        log("read_data", f"image={image} offset={offset} length={length} source={raw_path} raw=1")
++        sent, chunks = write_grouped_chunks(
++            fd, iter_raw_range(raw_path, offset, length, args.chunk_size),
++            f"image{image}", args.write_timeout, args.write_slice)
++        log("tx", f"image={image} bytes={sent} grouped=1 chunks={chunks}")
++        return sent
++
++    if local_path:
++        size = local_file_size(local_path)
++        if offset + length > size:
++            raise EOFError(
++                f"range outside local firmware image={image}: offset={offset} "
++                f"length={length} size={size} path={local_path}"
++            )
++        log("read_data", f"image={image} offset={offset} length={length} source={local_path} size={size} local=1")
++        sent, chunks = write_grouped_chunks(
++            fd, iter_raw_range(local_path, offset, length, args.chunk_size),
++            f"image{image}", args.write_timeout, args.write_slice)
++        log("tx", f"image={image} bytes={sent} grouped=1 chunks={chunks}")
++        return sent
++
++    path = IMAGE_PATHS[image]
++    if fat is None:
++        raise FileNotFoundError(
++            f"no local firmware or modem FAT source for image={image} path={path}"
++        )
++    size = fat.file_size(path)
++    if raw_path:
++        log("source_fallback", f"image={image} missing_raw={raw_path} source={path}")
++    log("read_data", f"image={image} offset={offset} length={length} source={path} size={size} fat=1")
++    sent, chunks = write_grouped_chunks(
++        fd, fat.iter_range(path, offset, length, args.chunk_size),
++        f"image{image}", args.write_timeout, args.write_slice)
++    log("tx", f"image={image} bytes={sent} grouped=1 chunks={chunks}")
++    return sent
++
++
++def handle_packet(fd, fat, data, args, hello_mode_override=None, ks_pending_phase=None):
++    words = pack_words(data)
++    cmd = words[0] if words else 0
++    pkt_len = words[1] if len(words) > 1 else len(data)
++    log("rx", f"len={len(data)} cmd={cmd} pkt_len={pkt_len} words={' '.join(str(x) for x in words[:12])}")
++    if cmd == 0 and pkt_len == 0 and not any(data):
++        log("rx_empty", f"len={len(data)}")
++        return "empty", 0, None
++    if cmd == CMD_HELLO:
++        if len(data) < SAHARA_HELLO_LEN:
++            raise RuntimeError(f"short HELLO len={len(data)}")
++        target_mode = words[5] if len(words) > 5 else 0
++        send_hello_resp(fd, words, args, hello_mode_override)
++        if target_mode == 3:
++            if args.mode3_exec:
++                # The device answers a mode3 HELLO with SAHARA_CMD_READY, but that
++                # 8-byte packet is sometimes delivered with an all-zero payload and
++                # dropped by the driver, so do not wait for it: send the EXEC now.
++                queue = getattr(args, "cmd_exec_queue", [])
++                if queue:
++                    cmd_id = queue.pop(0)
++                    log("mode3_exec", f"sending CMD_EXEC id={cmd_id} without waiting for READY")
++                    try:
++                        send_cmd_exec(fd, cmd_id, args)
++                    except (TimeoutError, RuntimeError, OSError) as exc:
++                        log("mode3_exec", f"CMD_EXEC id={cmd_id} failed: {exc}")
++                else:
++                    log("mode3_exec", "no command queued")
++            if args.mode3_follow:
++                log("mode3_follow", "keeping session open after mode3 HELLO")
++                return "progress", 0, None
++            if args.mode3_close_delay >= 0:
++                return "mode3_close", 0, None
++        if args.continuous:
++            return "progress", 0, None
++        return "restart", 0, None
++    if cmd == CMD_READ_DATA:
++        if len(words) < 5:
++            raise RuntimeError("short READ_DATA")
++        image = words[2]
++        offset = words[3]
++        length = words[4]
++        args.last_image = image
++        if read_data_filter_matches(args.stop_before_read_data_image,
++                                    args.stop_before_read_data_min_offset,
++                                    image, offset):
++            log("stop_before_read_data", f"image={image} offset={offset} length={length}")
++            log_diag_state(args, f"stop_before_read_data image={image} offset={offset}")
++            return "stop_before_read_data", 0, image
++        sent = stream_image(fd, fat, image, offset, length, args)
++        if args.diag_after_read_data_image != -2 and \
++                (args.diag_after_read_data_image < 0 or
++                 args.diag_after_read_data_image == image) and \
++                offset >= args.diag_after_read_data_min_offset:
++            log_diag_state(args, f"after_read_data image={image} offset={offset}")
++        if read_data_filter_matches(args.stop_after_read_data_image,
++                                    args.stop_after_read_data_min_offset,
++                                    image, offset):
++            log("stop_after_read_data", f"image={image} offset={offset} length={length} bytes={sent}")
++            log_diag_state(args, f"stop_after_read_data image={image} offset={offset}")
++            return "stop_after_read_data", sent, image
++        follow_image = args.read_data_follow_image
++        if args.read_data_follow_timeout > 0 and \
++           (follow_image < 0 or follow_image == image) and \
++           offset >= args.read_data_follow_min_offset:
++            return "read_data_follow", sent, image
++        if args.continuous:
++            return "progress", sent, image
++        return "restart", sent, image
++    if cmd == CMD_END_OF_IMAGE:
++        image = words[2] if len(words) > 2 else None
++        status = words[3] if len(words) > 3 else None
++        log("end_of_image", f"image={image} status={status}")
++        if status == 0:
++            # DONE is a one-shot message: if it lands while the SBL is still busy
++            # committing the image it just received, it is simply lost and the
++            # device never answers DONE_RESP. Measured same-session ack rate:
++            # 34 (40 B) 60%, 40 (13 KB) 60%, 41 (42 KB) 65%, 25 (913 KB) 30%,
++            # 8 (84 MB) 0/5. Waiting for DONE_RESP afterwards does not help
++            # (M154: 0/8 with a 20 s window) - only sending DONE later does.
++            # A flat 1 s delay helps the 913 KB image (25->33 goes 24% -> 55%)
++            # but hurts the small ones (40->41 goes 67% -> 58%), so the delay
++            # is scaled by image size and capped below the device's ~3 s
++            # patience (M156).
++            delay = args.done_send_delay
++            if args.done_send_delay_per_mb > 0:
++                size = SEEN_IMAGE_SIZE.get(image, 0)
++                delay = min(args.done_send_delay_per_mb * size / (1024.0 * 1024.0),
++                            args.done_send_delay_cap)
++            # M172: the Android reference (ks, captured 2026-11-16) pushes all 12
++            # images back to back in 1.3 s with no HELLO/DONE_RESP round trip
++            # between them, so ks only sends DONE once, at the very end. Our
++            # per-image DONE is what makes the SBL answer DONE_RESP and re-HELLO
++            # after every image, and each of those extra state transitions is a
++            # chance to desync. --done-only-images lets a run match ks: name the
++            # image ids that should be followed by DONE (just the last one) and
++            # every other END_OF_IMAGE simply waits for the next READ_DATA.
++            if args.done_only_images:
++                only = {int(x) for x in args.done_only_images.split(",") if x.strip()}
++                if image not in only:
++                    log("end_of_image", f"image={image} no DONE (done-only-images)")
++                    return "progress", 0, None
++            if delay > 0:
++                log("tx_delay", f"DONE delay={delay:.3f} image={image} "
++                                f"size={SEEN_IMAGE_SIZE.get(image, 0)}")
++                time.sleep(delay)
++            send_done(fd, args.write_timeout)
++            if args.done_retry_count > 0:
++                return "done_retry", 0, image
++            if args.keep_prepared_after_done or not args.unsafe_done_restart:
++                enable_keep_prepared(args)
++            if args.ks_pending_timeout > 0 and \
++               (args.ks_pending_image < 0 or args.ks_pending_image == image):
++                return "ks_pending_wait_done_resp", 0, None
++            if args.continuous:
++                return "progress", 0, None
++            if args.done_wait_timeout > 0:
++                return "done_wait", 0, None
++            if args.unsafe_done_restart:
++                return "done_restart", 0, image
++            return "stop", 0, None
++        return "stop", 0, None
++    if cmd == CMD_DONE_RESP:
++        image_tx_pending = words[2] if len(words) > 2 else None
++        if image_tx_pending == SAHARA_MODE_IMAGE_TX_PENDING:
++            meaning = "pending"
++        elif image_tx_pending == SAHARA_MODE_IMAGE_TX_COMPLETE:
++            meaning = "complete"
++        else:
++            meaning = "unknown"
++        log("done_resp", f"image_tx_pending={image_tx_pending} meaning={meaning}")
++        if args.notify_img_xfer_done_image >= 0 and \
++           getattr(args, "last_image", None) == args.notify_img_xfer_done_image:
++            log("esoc_notify", f"image={args.last_image} -> img_xfer_done")
++            write_esoc_notify(args, "img_xfer_done", f"done_resp_after_image_{args.last_image}")
++            log_diag_state(args, "after_img_xfer_done_notify")
++        # The last image's DONE_RESP is where AMSS starts running. Restarting the
++        # session here tears the transfer rings down, and the MHI channel RESET
++        # that follows lands ~1 s after AMSS asserts MDM2AP_STATUS (r5428). Stop
++        # instead and keep the rings prepared so the host leaves the device alone
++        # while it boots.
++        if args.stop_after_done_resp_image >= 0 and \
++           getattr(args, "last_image", None) == args.stop_after_done_resp_image:
++            log("done_resp_stop",
++                f"image={args.last_image} keep_prepared no restart")
++            enable_keep_prepared(args)
++            return "stop", 0, None
++        if image_tx_pending == SAHARA_MODE_IMAGE_TX_PENDING:
++            if args.keep_prepared_after_done_resp or not args.unsafe_done_restart:
++                enable_keep_prepared(args)
++            if args.ks_pending_timeout > 0 and \
++               (args.ks_pending_image < 0 or ks_pending_phase == "done_resp"):
++                return "ks_pending_wait_hello", 0, None
++            if args.done_resp_follow_timeout > 0:
++                return "done_resp_follow", 0, None
++            if args.continuous:
++                return "progress", 0, None
++            if args.unsafe_done_restart:
++                return "done_resp_restart", 0, None
++            return "stop", 0, None
++        if image_tx_pending == SAHARA_MODE_IMAGE_TX_COMPLETE:
++            if args.notify_img_xfer_done:
++                write_esoc_notify(args, "img_xfer_done", "done_resp_complete")
++                log_diag_state(args, "after_img_xfer_done_notify")
++            if args.done_resp_follow_timeout > 0:
++                return "done_resp_follow", 0, None
++        return "stop", 0, None
++    if cmd == CMD_READY:
++        sent = handle_cmd_ready(fd, args)
++        if getattr(args, "exec_failed", False):
++            return "restart", sent, None
++        return "progress", 0, None
++    if cmd == CMD_EXEC_RESP:
++        log("cmd_exec_resp", "received outside CMD_READY")
++        return "progress", 0, None
++    if cmd == CMD_SWITCH_MODE:
++        mode = words[2] if len(words) > 2 else None
++        log("switch_mode", f"mode={mode}")
++        return "progress", 0, None
++    if cmd == CMD_RESET:
++        # A cold SBL takes mdmddr (image 34) and then reboots itself to finish
++        # DDR training (see run_session). That reboot normally reaches us as
++        # ENODEV, but the same event can arrive as an explicit RESET packet, and
++        # returning "stop" there would break the outer session loop and leave the
++        # modem parked in SBL. Treat it like ENODEV: reopen and answer whatever
++        # the SBL asks for next.
++        log("reset", "received RESET (SBL restarting) - reopen and continue")
++        return "device_gone", 0, None
++    if args.ignore_unknown_rx:
++        log("unknown_rx", f"cmd={cmd} len={len(data)} pkt_len={pkt_len}")
++        return "empty", 0, None
++    raise RuntimeError(f"unhandled cmd {cmd}")
++
++
++def reset_modem(args):
++    """Reboot the modem through the Sahara protocol instead of PCIe.
++
++    remove+rescan on the root port is what keeps wedging the endpoint: the link
++    drops, AER recovery runs, the device ends up in D3cold and every later probe
++    fails with -22 / "Error allocating MSI vectors". A modem that is sitting in
++    SECONDARY BOOTLOADER does not need a PCIe reset at all - SAHARA_RESET is the
++    protocol's own reboot, it puts the device back in the boot ROM, and the next
++    session starts from HELLO on the same rings.
++    """
++    log("reset_modem", f"open {args.dev}")
++    try:
++        fd = os.open(args.dev, os.O_RDWR)
++    except OSError as exc:
++        log("reset_modem", f"open failed: {exc}")
++        return 1
++    try:
++        log("reset_modem", "send SAHARA_RESET")
++        send_probe_packet(fd, [CMD_RESET, 8])
++        if args.reset_modem_fast:
++            # Do not read: the EE drops to PRIMARY BOOTLOADER, the driver destroys
++            # the MHI device, and any read on this fd is ENODEV. The HELLO the
++            # modem sends after the reboot belongs to the *next* session, which
++            # runs once the node has been re-created.
++            log("reset_modem", "not reading (node is destroyed when the EE drops)")
++            return 0
++        got = drain_for(fd, args, args.stall_probe_wait)
++        for pkt in got:
++            log("reset_modem_rx",
++                f"len={len(pkt)} words={' '.join(str(w) for w in pack_words(pkt)[:12])}")
++        log("reset_modem", f"{len(got)} packet(s) came back")
++    finally:
++        os.close(fd)
++    return 0
++
++
++def send_probe_packet(fd, words):
++    buf = struct.pack(f"<{len(words)}I", *words)
++    try:
++        return os.write(fd, buf)
++    except OSError as exc:
++        log("stall_probe_error", f"write {' '.join(str(w) for w in words)} failed: {exc}")
++        return 0
++
++
++def drain_for(fd, args, seconds):
++    """Collect whatever the device sends inside `seconds` without touching state."""
++    packets = []
++    end = time.monotonic() + seconds
++    while True:
++        remaining = end - time.monotonic()
++        if remaining <= 0:
++            return packets
++        readable, _, _ = select.select([fd], [], [], min(remaining, 0.2))
++        if not readable:
++            continue
++        try:
++            data = os.read(fd, args.read_size)
++        except BlockingIOError:
++            continue
++        except OSError as exc:
++            # The channel can already be gone by the time a stall probe runs
++            # (ENODEV from mhi_sahara_read when the driver has torn the channel
++            # down). That is an answer in itself, not a reason to kill the run.
++            log("stall_probe_rx", f"read failed: {exc}")
++            return packets
++        if not data:
++            return packets
++        packets.append(data)
++        log("stall_probe_rx",
++            f"len={len(data)} words={' '.join(str(w) for w in pack_words(data)[:12])}")
++
++
++def run_stall_probe(fd, args, image):
++    """
++    The SBL stops asking for images at a random point and never resumes. The event
++    ring shows the host consumed everything, so the open question is whether the
++    device's Sahara server is still alive or the whole modem is wedged. Poke it with
++    the packets the protocol allows and log whatever comes back; a reply to RESET
++    means a protocol problem, silence means a dead device.
++    """
++    steps = [step.strip() for step in args.stall_probe_steps.split(",") if step.strip()]
++    log("stall_probe", f"image={image} steps={steps}")
++    log_diag_state(args, "stall_probe_before")
++    for step in steps:
++        if step == "reset":
++            log("stall_probe", "send RESET")
++            send_probe_packet(fd, [CMD_RESET, 8])
++        elif step == "ready":
++            log("stall_probe", "send READY")
++            send_probe_packet(fd, [CMD_READY, 8])
++        elif step == "hello":
++            log("stall_probe", f"send HELLO mode={args.hello_mode}")
++            send_probe_packet(fd, [CMD_HELLO, SAHARA_HELLO_LEN, 2, 1, 0,
++                                   args.hello_mode, 0, 0, 0, 0, 0, 0])
++        elif step == "switch":
++            log("stall_probe", "send SWITCH_MODE 0")
++            send_probe_packet(fd, [CMD_SWITCH_MODE, 12, 0, 0])
++        elif step == "notify":
++            log("stall_probe", "esoc img_xfer_done")
++            write_esoc_notify(args, "img_xfer_done", "stall_probe")
++            continue
++        elif step == "diag":
++            log_diag_state(args, f"stall_probe_{step}")
++            continue
++        else:
++            log("stall_probe", f"unknown step {step}")
++            continue
++        got = drain_for(fd, args, args.stall_probe_wait)
++        if got:
++            log("stall_probe", f"{step}: {len(got)} packet(s) came back")
++            return got
++        log("stall_probe", f"{step}: silent")
++    log_diag_state(args, "stall_probe_after")
++    return []
++
++
++def next_deadline(default_timeout, hold_deadline):
++    if hold_deadline is None:
++        return time.monotonic() + default_timeout, "idle"
++    return hold_deadline, "hold"
++
++
++def run_session(fat, args, index):
++    flags = os.O_RDWR | os.O_NONBLOCK
++    if hasattr(os, "O_CLOEXEC"):
++        flags |= os.O_CLOEXEC
++    log("session", f"{index} open {args.dev}")
++    # A cold SBL takes mdmddr (image 34) first and then resets itself to finish
++    # DDR training. That reset drops the EE, mhi_power_down() destroys the Sahara
++    # device and /dev/mhi_sahara0 disappears for ~1-3 s until the next probe
++    # re-registers it. Opening once and letting ENODEV escape is what ended every
++    # cold start at image=34 (r14002/r14004/r14005: same trace, 38-68 s).
++    open_deadline = time.monotonic() + args.reopen_timeout
++    while True:
++        try:
++            fd = os.open(args.dev, flags)
++            break
++        except OSError as exc:
++            if exc.errno not in (errno.ENODEV, errno.ENOENT, errno.ENXIO):
++                raise
++            if time.monotonic() >= open_deadline:
++                log("session", f"{index} open_gone {args.dev}: {exc}")
++                return 0, 0, "device_gone" if index > 1 else "stop"
++            time.sleep(0.2)
++    if args.reset_first and index == 1:
++        # SAHARA_RESET is the only modem reset that does not touch PCIe, but it has
++        # to happen inside the session that will consume the HELLO that follows.
++        # A separate process that opens, resets, reads the HELLO and closes leaves
++        # the modem waiting for HELLO_RESP with nobody to answer it (r13501 and
++        # r13503 both ended in "idle_timeout packets=0" exactly that way).
++        log("session", f"{index} reset_first: send SAHARA_RESET")
++        send_probe_packet(fd, [CMD_RESET, 8])
++        time.sleep(args.reset_first_delay)
++    packets = 0
++    bytes_sent = 0
++    mode3_deadline = None
++    done_wait_deadline = None
++    done_resp_deadline = None
++    done_retry_deadline = None
++    done_retry_left = 0
++    read_data_deadline = None
++    read_data_follow_image = None
++    restart_deadline = None
++    restart_action = None
++    restart_image = None
++    ks_pending_deadline = None
++    ks_pending_phase = None
++    hold_deadline = None
++    hello_retry_deadline = None
++    hello_retry_left = 0
++    hello_retry_words = None
++    close_reason = "idle"
++    keep_prepared_enabled = False
++    stall_probes = 0
++    # Packets recovered by a stall probe, replayed through the normal path.
++    pending_pkts = []
++    try:
++        deadline = time.monotonic() + args.idle_timeout
++        while True:
++            now_mono = time.monotonic()
++            active_deadline = deadline
++            stall_deadline = None
++            if args.stall_probe_delay >= 0 and stall_probes < args.stall_probe_count:
++                stall_deadline = deadline - args.idle_timeout + args.stall_probe_delay
++                active_deadline = min(active_deadline, stall_deadline)
++            if mode3_deadline is not None:
++                active_deadline = min(active_deadline, mode3_deadline)
++            if done_wait_deadline is not None:
++                active_deadline = done_wait_deadline
++            if done_resp_deadline is not None:
++                active_deadline = done_resp_deadline
++            if done_retry_deadline is not None:
++                active_deadline = min(active_deadline, done_retry_deadline)
++            if read_data_deadline is not None:
++                active_deadline = read_data_deadline
++            if restart_deadline is not None:
++                active_deadline = restart_deadline
++            if ks_pending_deadline is not None:
++                active_deadline = ks_pending_deadline
++            if hold_deadline is not None:
++                active_deadline = max(active_deadline, hold_deadline)
++            if hello_retry_deadline is not None:
++                active_deadline = min(active_deadline, hello_retry_deadline)
++            remaining = active_deadline - now_mono
++            if remaining <= 0:
++                if stall_deadline is not None and stall_deadline <= now_mono:
++                    stall_probes += 1
++                    try:
++                        got = run_stall_probe(fd, args,
++                                              getattr(args, "last_image", None))
++                    except Exception as exc:  # never let a probe kill the round
++                        log("stall_probe_error", f"probe aborted: {exc}")
++                        got = []
++                    if got:
++                        # M183: a reply means the SBL's Sahara server is alive and
++                        # just stopped talking to us. Push the reply back through
++                        # the normal packet path (it is usually the READ_DATA we
++                        # were waiting for) and drop the pending restart so the
++                        # session survives. With the probe disabled `got` is
++                        # always empty and this is a no-op.
++                        pending_pkts.extend(got)
++                        restart_deadline = None
++                        restart_action = None
++                        restart_image = None
++                        log("stall_probe",
++                            f"resuming with {len(got)} packet(s), restart cancelled")
++                    deadline = time.monotonic() + args.idle_timeout
++                    continue
++                if mode3_deadline is not None and mode3_deadline <= now_mono:
++                    log("session", f"{index} mode3_close packets={packets} bytes_sent={bytes_sent}")
++                    return packets, bytes_sent, "mode3_close"
++                if done_wait_deadline is not None and done_wait_deadline <= now_mono:
++                    log("session", f"{index} done_wait_timeout packets={packets} bytes_sent={bytes_sent}")
++                    return packets, bytes_sent, "done_wait"
++                if done_retry_deadline is not None and done_retry_deadline <= now_mono:
++                    done_retry_left -= 1
++                    log("done_retry", f"no answer to DONE, resend left={done_retry_left}")
++                    try:
++                        send_done(fd, args.write_timeout)
++                    except (TimeoutError, RuntimeError, OSError) as exc:
++                        log("done_retry", f"resend failed: {exc}")
++                    if done_retry_left > 0:
++                        done_retry_deadline = time.monotonic() + args.done_retry_delay
++                    else:
++                        done_retry_deadline = None
++                        log("session", f"{index} done_retry_exhausted packets={packets} bytes_sent={bytes_sent}")
++                        return packets, bytes_sent, "done_wait"
++                    continue
++                if done_resp_deadline is not None and done_resp_deadline <= now_mono:
++                    log("session", f"{index} done_resp_follow_timeout packets={packets} bytes_sent={bytes_sent}")
++                    return packets, bytes_sent, "done_resp_follow"
++                if read_data_deadline is not None and read_data_deadline <= now_mono:
++                    log_diag_state(args, f"read_data_follow_timeout image={read_data_follow_image}")
++                    log("session", f"{index} read_data_follow_timeout image={read_data_follow_image} packets={packets} bytes_sent={bytes_sent}")
++                    return packets, bytes_sent, "read_data_follow"
++                if restart_deadline is not None and restart_deadline <= now_mono:
++                    log("session", f"{index} {restart_action} packets={packets} bytes_sent={bytes_sent}")
++                    return packets, bytes_sent, restart_action
++                if ks_pending_deadline is not None and ks_pending_deadline <= now_mono:
++                    log("session", f"{index} ks_pending_{ks_pending_phase}_timeout packets={packets} bytes_sent={bytes_sent}")
++                    return packets, bytes_sent, f"ks_pending_{ks_pending_phase}"
++                if hello_retry_deadline is not None and hello_retry_deadline <= now_mono:
++                    hello_retry_left -= 1
++                    log("hello_retry", f"resend HELLO_RESP left={hello_retry_left}")
++                    try:
++                        send_hello_resp(fd, hello_retry_words, args)
++                    except (TimeoutError, RuntimeError, OSError) as exc:
++                        log("hello_retry", f"resend failed: {exc}")
++                    if hello_retry_left > 0:
++                        hello_retry_deadline = time.monotonic() + args.hello_resp_retry_delay
++                    else:
++                        hello_retry_deadline = None
++                    continue
++                if hold_deadline is not None and active_deadline == hold_deadline:
++                    close_reason = "hold_after_image"
++                log("session", f"{index} {close_reason}_timeout packets={packets} bytes_sent={bytes_sent}")
++                return packets, bytes_sent, close_reason
++            try:
++                if pending_pkts:
++                    data = pending_pkts.pop(0)
++                elif args.active_read_drain:
++                    data = os.read(fd, args.read_size)
++                else:
++                    readable, _, _ = select.select([fd], [], [], min(remaining, 1.0))
++                    if not readable:
++                        continue
++                    data = os.read(fd, args.read_size)
++            except BlockingIOError:
++                if args.active_read_drain:
++                    time.sleep(min(max(args.active_read_interval, 0.001), max(remaining, 0.0)))
++                continue
++            except OSError as exc:
++                # ENODEV here is the device being torn down under us, not a
++                # transport error: the SBL reset itself after mdmddr (or the AMSS
++                # moved the EE past SBL). Reopen and let the next session answer
++                # whatever the SBL asks for next.
++                if exc.errno != errno.ENODEV:
++                    raise
++                log("session",
++                    f"{index} device_gone packets={packets} bytes_sent={bytes_sent}: {exc}")
++                return packets, bytes_sent, "device_gone"
++            if not data:
++                log("session", f"{index} eof packets={packets} bytes_sent={bytes_sent}")
++                return packets, bytes_sent, "eof"
++            packets += 1
++            if args.ks_strict_done_resp and ks_pending_phase == "done_resp":
++                words = pack_words(data)
++                cmd = words[0] if words else 0
++                pkt_len = words[1] if len(words) > 1 else len(data)
++                if cmd == CMD_HELLO:
++                    log("ks_strict", f"discard_out_of_sequence_hello len={len(data)} pkt_len={pkt_len}")
++                    continue
++            hello_mode_override = None
++            if restart_deadline is not None and restart_action == "done_restart" and \
++               args.done_hello_mode >= 0 and args.done_hello_mode_image >= -1 and \
++               (args.done_hello_mode_image < 0 or args.done_hello_mode_image == restart_image):
++                hello_mode_override = args.done_hello_mode
++            action, sent, image = handle_packet(fd, fat, data, args, hello_mode_override, ks_pending_phase)
++            if args.hello_resp_retry > 0 and action != "empty":
++                retry_words = pack_words(data)
++                if retry_words and retry_words[0] == CMD_HELLO and \
++                   (len(retry_words) < 6 or retry_words[5] != 3):
++                    hello_retry_words = retry_words
++                    hello_retry_left = args.hello_resp_retry
++                    hello_retry_deadline = time.monotonic() + args.hello_resp_retry_delay
++            bytes_sent += sent
++            if action == "empty":
++                # An all-zero packet is noise from the DL ring, not an answer:
++                # it must not cancel a pending HELLO_RESP retry. enuma sends one
++                # of these 1 ms after HELLO_RESP and then goes quiet when the SBL
++                # did not take the response, which is exactly the case the retry
++                # exists for.
++                #
++                # After image data, though, the same all-zero TRE can be the
++                # SBL's stand-in for END_OF_IMAGE: enuma answers the last
++                # READ_DATA of mdmddr with a 16-byte zero packet and then never
++                # speaks again. --empty-as-done answers that with DONE so the
++                # device gets the acknowledgement it is waiting on.
++                if args.empty_as_done and bytes_sent > 0:
++                    log("session", f"{index} empty_as_done bytes_sent={bytes_sent}")
++                    try:
++                        send_done(fd, args.write_timeout)
++                        if args.done_retry_count > 0:
++                            done_retry_left = args.done_retry_count
++                            done_retry_deadline = time.monotonic() + args.done_retry_delay
++                        else:
++                            done_retry_left = 0
++                            done_retry_deadline = None
++                    except (TimeoutError, RuntimeError, OSError) as exc:
++                        log("session", f"{index} empty_as_done send failed: {exc}")
++                continue
++            hello_retry_deadline = None
++            hello_retry_left = 0
++            deadline = time.monotonic() + args.idle_timeout
++            if restart_deadline is not None and restart_action in ("done_restart", "done_resp_restart") and action == "restart" and sent == 0 and image is None:
++                if args.done_hello_close_image >= -1 and \
++                   (args.done_hello_close_image < 0 or args.done_hello_close_image == restart_image):
++                    restart_action = "done_hello_restart"
++                    restart_deadline = time.monotonic() + args.done_hello_close_delay
++                    log("session", f"{index} close_after_done_hello image={restart_image} delay={args.done_hello_close_delay}")
++                    continue
++                log("session", f"{index} continue_after_{restart_action}_packet")
++                restart_deadline = None
++                restart_action = None
++                restart_image = None
++                continue
++            if restart_deadline is not None:
++                log("session", f"{index} cancel_{restart_action}_after_packet")
++                restart_deadline = None
++                restart_action = None
++                restart_image = None
++            if done_wait_deadline is not None and action == "restart" and sent == 0 and image is None:
++                log("session", f"{index} continue_after_done_wait_packet")
++                done_wait_deadline = None
++                continue
++            if done_wait_deadline is not None and action != "done_wait":
++                log("session", f"{index} cancel_done_wait_after_packet")
++                done_wait_deadline = None
++            if done_retry_deadline is not None and action != "done_retry":
++                log("session", f"{index} cancel_done_retry_after_packet")
++                done_retry_deadline = None
++            if done_resp_deadline is not None and action == "restart" and sent == 0 and image is None:
++                log("session", f"{index} continue_after_done_resp_packet")
++                done_resp_deadline = None
++                continue
++            if done_resp_deadline is not None and action != "done_resp_follow":
++                log("session", f"{index} cancel_done_resp_follow_after_packet")
++                done_resp_deadline = None
++            if read_data_deadline is not None and action != "read_data_follow":
++                log("session", f"{index} cancel_read_data_follow_after_packet image={read_data_follow_image}")
++                read_data_deadline = None
++                read_data_follow_image = None
++            if ks_pending_deadline is not None and action == "restart" and sent == 0 and image is None and ks_pending_phase == "hello":
++                log("session", f"{index} continue_after_ks_pending_hello")
++                ks_pending_deadline = None
++                ks_pending_phase = None
++                continue
++            if ks_pending_deadline is not None and action not in ("ks_pending_wait_done_resp", "ks_pending_wait_hello"):
++                log("session", f"{index} cancel_ks_pending_after_packet phase={ks_pending_phase}")
++                ks_pending_deadline = None
++                ks_pending_phase = None
++            if sent and mode3_deadline is not None:
++                if args.mode3_close_sticky:
++                    # The device kept streaming after the mode3 HELLO, so this session is a
++                    # normal data session now: replace the short mode3 window with the
++                    # ordinary "quiet for N seconds" restart deadline. Keeping the original
++                    # mode3 timestamp would fire the instant the burst pauses.
++                    mode3_deadline = None
++                    if restart_deadline is None:
++                        restart_deadline = time.monotonic() + args.restart_after_packet_delay
++                        restart_action = "restart"
++                        log("session", f"{index} mode3_close_sticky_to_restart_delay={args.restart_after_packet_delay}")
++                    else:
++                        log("session", f"{index} mode3_close_sticky_cleared")
++                else:
++                    log("session", f"{index} cancel_mode3_close_after_payload")
++                    mode3_deadline = None
++            if sent and image == args.keep_prepared_after_image and not keep_prepared_enabled:
++                keep_prepared_enabled = enable_keep_prepared(args)
++            if sent and image == args.hold_after_image and args.hold_after_image_timeout > 0:
++                hold_deadline = time.monotonic() + args.hold_after_image_timeout
++                close_reason = "hold_after_image"
++                if not keep_prepared_enabled:
++                    keep_prepared_enabled = enable_keep_prepared(args)
++                log("session", f"{index} hold_after_image={image} timeout={args.hold_after_image_timeout}")
++            if action == "mode3_close":
++                mode3_deadline = time.monotonic() + args.mode3_close_delay
++                log("session", f"{index} mode3_close_delay={args.mode3_close_delay}")
++            if action == "done_wait":
++                done_wait_deadline = time.monotonic() + args.done_wait_timeout
++                log("session", f"{index} done_wait_timeout={args.done_wait_timeout}")
++            if action == "done_retry":
++                done_retry_left = args.done_retry_count
++                done_retry_deadline = time.monotonic() + args.done_retry_delay
++                log("session", f"{index} done_retry_count={args.done_retry_count} "
++                               f"delay={args.done_retry_delay} image={image}")
++            if action == "done_resp_follow":
++                done_resp_deadline = time.monotonic() + args.done_resp_follow_timeout
++                log("session", f"{index} done_resp_follow_timeout={args.done_resp_follow_timeout}")
++            if action == "read_data_follow":
++                read_data_follow_image = image
++                read_data_deadline = time.monotonic() + args.read_data_follow_timeout
++                log("session", f"{index} read_data_follow_timeout={args.read_data_follow_timeout} image={image}")
++            if action == "ks_pending_wait_done_resp":
++                ks_pending_phase = "done_resp"
++                ks_pending_deadline = time.monotonic() + args.ks_pending_timeout
++                log("session", f"{index} ks_pending_wait_done_resp_timeout={args.ks_pending_timeout}")
++            if action == "ks_pending_wait_hello":
++                ks_pending_phase = "hello"
++                ks_pending_deadline = time.monotonic() + args.ks_pending_timeout
++                log("session", f"{index} ks_pending_wait_hello_timeout={args.ks_pending_timeout}")
++            if action in ("stop", "stop_before_read_data", "stop_after_read_data"):
++                return packets, bytes_sent, action
++            if action in ("restart", "done_restart", "done_resp_restart") and hold_deadline is None:
++                delay = args.restart_after_packet_delay
++                if action == "done_restart" and args.done_restart_delay >= 0:
++                    delay = args.done_restart_delay
++                if action == "done_resp_restart" and args.done_resp_restart_delay >= 0:
++                    delay = args.done_resp_restart_delay
++                if delay > 0:
++                    restart_action = action
++                    restart_image = image
++                    restart_deadline = time.monotonic() + delay
++                    log("session", f"{index} {action}_delay={delay}")
++                    continue
++                log("session", f"{index} {action} packets={packets} bytes_sent={bytes_sent}")
++                return packets, bytes_sent, action
++    finally:
++        os.close(fd)
++        log("session", f"{index} close")
++
++
++def parse_cmd_exec_ids(text):
++    ids = []
++    for part in text.split(","):
++        part = part.strip()
++        if not part:
++            continue
++        cmd_id = int(part, 0)
++        if cmd_id < 0 or cmd_id > 0xffffffff:
++            raise ValueError(f"invalid command id {part}")
++        ids.append(cmd_id)
++    return ids
++
++
++def parse_args():
++    parser = argparse.ArgumentParser(description="Read-only multi-image Sahara loader for lmi SDX55M diagnostics")
++    parser.add_argument("--dev", default="/dev/mhi_sahara0")
++    parser.add_argument("--reset-modem-fast", action="store_true",
++                        help="with --reset-modem: write SAHARA_RESET and exit without reading")
++    parser.add_argument("--reset-first", action="store_true",
++                        help="send SAHARA_RESET at the start of every session (no PCIe reset)")
++    parser.add_argument("--reset-first-delay", type=float, default=1.0,
++                        help="Seconds to wait after SAHARA_RESET before reading HELLO")
++    parser.add_argument("--reset-modem", action="store_true",
++                        help="send SAHARA_RESET to the modem and exit (no PCIe remove/rescan)")
++    parser.add_argument("--log-file", default="",
++                        help="Write the log here instead of stdout so the SSH pipe "
++                             "stays out of the Sahara round trip")
++    parser.add_argument("--modem", default="/dev/disk/by-partlabel/modem")
++    parser.add_argument(
++        "--firmware-dir",
++        default="/lib/firmware/qcom/sdx55m",
++        help="local ignored signed SDX55M firmware directory (preferred over FAT)",
++    )
++    parser.add_argument("--sessions", type=int, default=16)
++    parser.add_argument("--idle-timeout", type=float, default=90.0)
++    parser.add_argument("--between-sessions", type=float, default=2.0)
++    parser.add_argument("--reopen-timeout", type=float, default=20.0,
++                        help="Seconds to wait for /dev/mhi_sahara0 to come back "
++                             "after the SBL resets itself past mdmddr")
++    parser.add_argument("--stall-probe-delay", type=float, default=-1.0,
++                        help="Seconds of silence before poking a stalled device (-1 = off)")
++    parser.add_argument("--stall-probe-count", type=int, default=1,
++                        help="How many stall probes to run per session")
++    parser.add_argument("--stall-probe-wait", type=float, default=3.0,
++                        help="Seconds to wait for a reply after each probe packet")
++    parser.add_argument("--stall-probe-steps", default="reset,ready,hello,notify",
++                        help="Comma separated probe steps: reset,ready,hello,switch,notify,diag")
++    parser.add_argument("--restart-after-packet-delay", type=float, default=1.0)
++    parser.add_argument("--gone-limit", type=int, default=3,
++                        help="Stop after this many consecutive sessions where the "
++                             "Sahara node never came back (the modem left for mission mode)")
++    parser.add_argument("--continuous", action="store_true")
++    parser.add_argument("--active-read-drain", action="store_true")
++    parser.add_argument("--active-read-interval", type=float, default=0.02)
++    parser.add_argument("--done-restart-delay", type=float, default=-1.0)
++    parser.add_argument("--done-only-images", default="",
++                        help="Comma separated image ids that should be answered with "
++                             "DONE. When set, every other END_OF_IMAGE just waits for "
++                             "the next READ_DATA, which is what Android ks does")
++    parser.add_argument("--done-retry-count", type=int, default=0,
++                        help="Resend DONE up to N times when nothing comes back within "
++                             "--done-retry-delay. DONE is one-shot and the SBL drops it "
++                             "while it is still committing the image (enuma: aop 154 KB "
++                             "swallowed, device then sat silent for the whole session). "
++                             "Retries stay inside the same session, so the channel state "
++                             "the SBL is waiting on is never torn down.")
++    parser.add_argument("--done-retry-delay", type=float, default=0.5)
++    parser.add_argument("--empty-as-done", action="store_true",
++                        help="Treat an all-zero packet that arrives after image data "
++                             "as a stand-in for END_OF_IMAGE and answer it with DONE. "
++                             "enuma: after the last READ_DATA of mdmddr the SBL sends a "
++                             "16-byte all-zero TRE instead of END_OF_IMAGE and then "
++                             "stays silent for the rest of the session, which looks "
++                             "exactly like a lost image commit.")
++    parser.add_argument("--done-send-delay", type=float, default=0.0,
++                        help="Sleep this long before sending DONE in answer to "
++                             "END_OF_IMAGE. The SBL drops DONE if it arrives while "
++                             "it is still committing the image, and the drop rate "
++                             "tracks image size (0/5 acked for the 84 MB image). "
++                             "Keep it under ~2 s: after ~3 s of host silence the "
++                             "device re-announces HELLO(status=3) and that is fatal.")
++    parser.add_argument("--done-send-delay-per-mb", type=float, default=0.0,
++                        help="Size-scaled variant: delay = this * image_MB, clamped "
++                             "to --done-send-delay-cap. A flat 1 s helped the 913 KB "
++                             "image and hurt the 13 KB ones, so scale instead.")
++    parser.add_argument("--done-send-delay-cap", type=float, default=2.0)
++    parser.add_argument("--done-hello-close-image", type=int, default=-2)
++    parser.add_argument("--done-hello-close-delay", type=float, default=1.0)
++    parser.add_argument("--done-hello-mode-image", type=int, default=-2)
++    parser.add_argument("--done-hello-mode", type=int, default=-1)
++    parser.add_argument("--done-wait-timeout", type=float, default=0.0)
++    parser.add_argument("--done-resp-restart-delay", type=float, default=-1.0)
++    parser.add_argument("--stop-after-done-resp-image", type=int, default=-1,
++                        help="After this image's DONE_RESP, keep the transfer rings "
++                             "prepared and end the run instead of restarting the "
++                             "session (which sends an MHI channel RESET). Use the "
++                             "last image of the chain, e.g. 6 for apps.mbn.")
++    parser.add_argument("--done-resp-follow-timeout", type=float, default=0.0)
++    parser.add_argument("--unsafe-done-restart", action="store_true")
++    parser.add_argument("--read-data-follow-timeout", type=float, default=0.0)
++    parser.add_argument("--read-data-follow-image", type=int, default=-1)
++    parser.add_argument("--read-data-follow-min-offset", type=int, default=0)
++    parser.add_argument("--stop-before-read-data-image", type=int, default=-2)
++    parser.add_argument("--stop-before-read-data-min-offset", type=int, default=0)
++    parser.add_argument("--stop-after-read-data-image", type=int, default=-2)
++    parser.add_argument("--stop-after-read-data-min-offset", type=int, default=0)
++    parser.add_argument("--diag-state-path", default="/sys/bus/pci/devices/*/sdx55m_esoc_diag_state")
++    parser.add_argument("--esoc-notify-path", default="/sys/bus/pci/devices/*/sdx55m_esoc_diag_notify")
++    parser.add_argument("--notify-img-xfer-done", action="store_true")
++    parser.add_argument(
++        "--notify-img-xfer-done-image",
++        type=int,
++        default=-1,
++        help="Raise ESOC_IMG_XFER_DONE once the DONE_RESP for this image arrives "
++             "(the SBL reports image_tx_pending=0 even on the last image, so the "
++             "image_tx_pending based --notify-img-xfer-done never fires).",
++    )
++    parser.add_argument("--diag-after-read-data-image", type=int, default=-1,
++                        help="Log esoc diag state after READ_DATA for this image id "
++                             "(-1 = every image, -2 = never)")
++    parser.add_argument("--diag-after-read-data-min-offset", type=int, default=0)
++    parser.add_argument("--ks-pending-timeout", type=float, default=0.0)
++    parser.add_argument("--ks-pending-image", type=int, default=-1)
++    parser.add_argument("--ks-strict-done-resp", action="store_true")
++    parser.add_argument("--empty-limit", type=int, default=4)
++    parser.add_argument("--ignore-unknown-rx", action="store_true")
++    parser.add_argument("--read-size", type=int, default=4096)
++    parser.add_argument("--chunk-size", type=int, default=65536)
++    parser.add_argument("--write-slice", type=int, default=WRITE_SLICE_DEFAULT,
++                        help="Bytes per write(); must stay under 127 * MTU")
++    parser.add_argument("--max-request", type=int, default=268435456)
++    parser.add_argument("--max-command-response", type=int, default=16777216)
++    parser.add_argument("--write-timeout", type=float, default=30.0)
++    parser.add_argument("--command-timeout", type=float, default=30.0)
++    parser.add_argument("--cmd-exec", default="9")
++    parser.add_argument("--image16", default="/dev/disk/by-partlabel/mdm1m9kefs1")
++    parser.add_argument("--image17", default="/dev/disk/by-partlabel/mdm1m9kefs2")
++    parser.add_argument("--image20", default="/dev/disk/by-partlabel/mdm1m9kefs3")
++    parser.add_argument("--image34", default="/dev/disk/by-partlabel/mdmddr")
++    parser.add_argument("--image40", default="/dev/disk/by-partlabel/msadp")
++    parser.add_argument("--hello-mode", type=int, default=0)
++    parser.add_argument("--hello-resp-delay", type=float, default=0.0)
++    parser.add_argument(
++        "--hello-resp-retry",
++        type=int,
++        default=0,
++        help="Resend HELLO_RESP this many extra times when no packet follows it. The "
++             "device consumes the TRE (chan 2 xfer event) and then goes silent, so "
++             "re-asserting the same packet is the only host-side action left that "
++             "could wake a client which missed the completion edge",
++    )
++    parser.add_argument("--hello-resp-retry-delay", type=float, default=0.05)
++    parser.add_argument("--echo-hello-mode", action="store_true")
++    parser.add_argument("--mode3-close-delay", type=float, default=2.0)
++    parser.add_argument(
++        "--mode3-follow",
++        action="store_true",
++        help="Keep the session open after a mode3 HELLO; the device normally follows it "
++             "with the next READ_DATA in the same session, so closing here wedges it",
++    )
++    parser.add_argument(
++        "--mode3-exec",
++        action="store_true",
++        help="Send the next queued CMD_EXEC right after answering a mode3 HELLO, without "
++             "waiting for SAHARA_CMD_READY (that packet can arrive with a zero payload)",
++    )
++    parser.add_argument("--after-mode3-delay", type=float, default=34.0)
++    parser.add_argument(
++        "--mode3-close-sticky",
++        action="store_true",
++        help="Keep the mode3 close deadline even after a payload was served in that "
++             "session. Serving READ_DATA inside the mode3 session leaves the device wedged; "
++             "closing and letting it re-ask in a fresh session works.",
++    )
++    parser.add_argument("--hold-after-image", type=int, default=-1)
++    parser.add_argument("--hold-after-image-timeout", type=float, default=0.0)
++    parser.add_argument("--keep-prepared-after-image", type=int, default=-1)
++    parser.add_argument("--keep-prepared-after-done", action="store_true")
++    parser.add_argument("--keep-prepared-after-done-resp", action="store_true")
++    parser.add_argument("--keep-prepared-param", default="/sys/module/mhi_sahara_diag/parameters/keep_prepared_on_release")
++    args = parser.parse_args()
++    args.cmd_exec_queue = parse_cmd_exec_ids(args.cmd_exec)
++    return args
++
++
++def main():
++    global LOG_STREAM
++    args = parse_args()
++    if args.log_file:
++        # Append, never truncate: two loaders can overlap across a reboot and a
++        # truncating open leaves a hole of NUL bytes where the first lines were.
++        LOG_STREAM = open(args.log_file, "a", buffering=1, encoding="utf-8")
++        log("run", f"start pid={os.getpid()} argv={' '.join(sys.argv[1:])}")
++    if args.reset_modem:
++        return reset_modem(args)
++    initial_keep_prepared = read_keep_prepared(args)
++    fat = None
++    if args.modem and os.path.exists(args.modem):
++        fat = Fat16(args.modem)
++    else:
++        log("fat", f"modem source unavailable path={args.modem}; local firmware only")
++    total_packets = 0
++    total_bytes = 0
++    empty = 0
++    gone = 0
++    try:
++        for image, path in sorted(IMAGE_PATHS.items()):
++            raw_path = raw_image_path(image, args)
++            if raw_path and os.path.exists(raw_path):
++                log("map", f"image={image} path={path} raw={raw_path}")
++                continue
++            local_path = local_image_path(image, args)
++            if local_path:
++                log("map", f"image={image} path={path} local={local_path} size={local_file_size(local_path)}")
++                continue
++            if fat is None:
++                log("map_missing", f"image={image} path={path} source=unavailable")
++                continue
++            try:
++                log("map", f"image={image} path={path} size={fat.file_size(path)} fat=1")
++            except Exception as exc:
++                log("map_error", f"image={image} path={path} error={exc}")
++        for index in range(1, args.sessions + 1):
++            packets, bytes_sent, reason = run_session(fat, args, index)
++            total_packets += packets
++            total_bytes += bytes_sent
++            if reason == "device_gone":
++                # Stage boundary, not a dead session: the modem reset itself and
++                # the SBL is about to ask for the next image. Do not let this
++                # count towards --empty-limit.
++                empty = 0
++                # ...but when the chain finished, the modem left Sahara for
++                # mission mode and the node never comes back. Each of those
++                # sessions costs a full --reopen-timeout, so stop after a few.
++                gone += 1
++                if gone >= args.gone_limit:
++                    log("summary",
++                        f"stop_after_gone_sessions={gone} (Sahara node never came back)")
++                    break
++            elif packets == 0:
++                gone = 0
++                empty += 1
++            else:
++                gone = 0
++                empty = 0
++            if empty >= args.empty_limit:
++                log("summary", f"stop_after_empty_sessions={empty}")
++                break
++            if reason in ("stop", "stop_before_read_data", "stop_after_read_data"):
++                log("summary", f"stop_after_terminal_packet reason={reason}")
++                break
++            if index != args.sessions:
++                delay = args.after_mode3_delay if reason == "mode3_close" else args.between_sessions
++                if delay > 0:
++                    log("session", f"{index} sleep={delay} reason={reason}")
++                    time.sleep(delay)
++    finally:
++        if fat is not None:
++            fat.close()
++        restore_keep_prepared(args, initial_keep_prepared)
++    log("summary", f"packets={total_packets} bytes_sent={total_bytes}")
++    return 0 if total_packets else 2
++
++
++if __name__ == "__main__":
++    try:
++        raise SystemExit(main())
++    except Exception as exc:
++        log("fatal", repr(exc))
++        raise
+diff --git a/lmi/scripts/summarize-dtb.sh b/lmi/scripts/summarize-dtb.sh
+new file mode 100755
+index 000000000000..93e066094af6
+--- /dev/null
++++ b/lmi/scripts/summarize-dtb.sh
+@@ -0,0 +1,105 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
++INPUT=${1:-"$REPO_DIR/arch/arm64/boot/dts/qcom/sm8250-xiaomi-lmi.dts"}
++VERIFY=${VERIFY_RESERVED_MEMORY:-"/home/ccc007/Android/Kernel/lmi/sm8250-xiaomi-lmi-boot/scripts/verify-reserved-memory.py"}
++TMP_DIR=
++
++cleanup() {
++  if [ -n "$TMP_DIR" ]; then
++    rm -rf "$TMP_DIR"
++  fi
++}
++trap cleanup EXIT
++
++if [ ! -f "$INPUT" ]; then
++  printf 'missing input: %s\n' "$INPUT" >&2
++  exit 1
++fi
++
++SOURCE="$INPUT"
++case "$INPUT" in
++  *.dtb)
++    if ! command -v dtc >/dev/null 2>&1; then
++      printf 'dtc is required to summarize a DTB\n' >&2
++      exit 1
++    fi
++    TMP_DIR=$(mktemp -d)
++    SOURCE="$TMP_DIR/input.dts"
++    dtc -I dtb -O dts -o "$SOURCE" "$INPUT"
++    ;;
++esac
++
++python3 - "$SOURCE" <<'PY'
++import pathlib
++import re
++import sys
++
++path = pathlib.Path(sys.argv[1])
++text = path.read_text(errors="replace")
++text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
++text = re.sub(r"//.*", "", text)
++
++print(f"source={path}")
++
++for name in ("model", "bootargs"):
++    m = re.search(rf"\b{name}\s*=\s*\"([^\"]+)\"\s*;", text)
++    if m:
++        print(f"{name}={m.group(1)}")
++
++m = re.search(r"\bcompatible\s*=\s*((?:\"[^\"]+\"\s*,?\s*)+)\s*;", text)
++if m:
++    values = re.findall(r"\"([^\"]+)\"", m.group(1))
++    print("compatible=" + ",".join(values))
++
++mem = re.search(r"memory@[^{]+\{(?P<body>.*?)\};", text, flags=re.S)
++if mem:
++    reg = re.search(r"\breg\s*=\s*<([^>]+)>\s*;", mem.group("body"))
++    if reg:
++        print("memory.reg=<" + " ".join(reg.group(1).split()) + ">")
++
++reserved = ""
++for pattern in (r"reserved-memory\s*\{", r"&\{/reserved-memory\}\s*\{"):
++    m = re.search(pattern, text)
++    if not m:
++        continue
++    depth = 1
++    pos = m.end()
++    start = pos
++    while pos < len(text) and depth:
++        if text[pos] == "{":
++            depth += 1
++        elif text[pos] == "}":
++            depth -= 1
++        pos += 1
++    reserved += "\n" + text[start : pos - 1]
++
++print("reserved-memory.fixed:")
++for node in re.finditer(r"(?:(?P<label>[A-Za-z_][\w]*):\s*)?(?P<name>[A-Za-z0-9_,.+-]+)(?:@[0-9a-fA-F]+)?\s*\{(?P<body>[^{}]*)\};", reserved, flags=re.S):
++    body = node.group("body")
++    reg = re.search(r"\breg\s*=\s*<([^>]+)>\s*;", body)
++    if not reg:
++        continue
++    nums = []
++    for raw in reg.group(1).split():
++        try:
++            nums.append(int(raw, 0))
++        except ValueError:
++            nums = []
++            break
++    if len(nums) < 4:
++        continue
++    addr = (nums[0] << 32) | nums[1]
++    size = (nums[2] << 32) | nums[3]
++    label = node.group("label") or node.group("name")
++    print(f"- {label}: 0x{addr:x}+0x{size:x}")
++PY
++
++if [ -x "$VERIFY" ]; then
++  VERIFY_ARGS=()
++  case "$INPUT" in
++    *.dts) VERIFY_ARGS+=(--allow-missing) ;;
++  esac
++  "$VERIFY" "$SOURCE" "${VERIFY_ARGS[@]}"
++fi

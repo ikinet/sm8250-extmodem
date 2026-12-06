@@ -1,0 +1,2280 @@
+From 5d567d7e3bd7989d6029b04ba791237ceb8114a6 Mon Sep 17 00:00:00 2001
+From: jin <dudulu@88.com>
+Date: Sat, 5 Dec 2026 07:16:27 +0800
+Subject: [PATCH 1/2] =?UTF-8?q?wip:=20enuma=20=E6=A8=A1=E7=BB=84=20bringup?=
+ =?UTF-8?q?=20=E5=BD=93=E5=89=8D=E7=8A=B6=E6=80=81=EF=BC=88QMAP=20?=
+ =?UTF-8?q?=E7=A7=BB=E6=A4=8D=E5=89=8D=EF=BC=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ drivers/bus/mhi/host/boot.c            | 170 ++++-
+ drivers/bus/mhi/host/init.c            |  65 ++
+ drivers/bus/mhi/host/internal.h        |  11 +-
+ drivers/bus/mhi/host/main.c            | 900 ++++++++++++++++++++++++-
+ drivers/bus/mhi/host/pci_generic.c     | 157 ++++-
+ drivers/bus/mhi/host/pm.c              |  10 +-
+ drivers/pci/controller/dwc/pcie-qcom.c | 569 +++++++++++++++-
+ net/qrtr/mhi.c                         |  12 +
+ 8 files changed, 1872 insertions(+), 22 deletions(-)
+
+diff --git a/drivers/bus/mhi/host/boot.c b/drivers/bus/mhi/host/boot.c
+index 19c84913c..c36e8b281 100644
+--- a/drivers/bus/mhi/host/boot.c
++++ b/drivers/bus/mhi/host/boot.c
+@@ -18,6 +18,47 @@
+ #include <linux/wait.h>
+ #include "internal.h"
+ 
++/*
++ * Fallback polling after the BHI firmware load.
++ *
++ * Upstream expects the device to announce its new execution environment with a
++ * BHI interrupt, which queues the matching device-state transition.  On the
++ * SDX55M used here that interrupt is not always delivered, so the state is
++ * sampled a bounded number of times and the same transition the interrupt
++ * would have queued is queued by hand.
++ *
++ * Do not force an M0 transition here: on this modem a forced M0 leaves it
++ * parked in SBL asking the host for Sahara images instead of booting on its
++ * own.
++ */
++static uint mhi_sbl_fw_poll_delay_ms = 500;
++module_param_named(sbl_fw_poll_delay_ms, mhi_sbl_fw_poll_delay_ms, uint, 0644);
++MODULE_PARM_DESC(sbl_fw_poll_delay_ms,
++		 "Delay before fallback polling firmware-loaded devices for SBL/Mission state");
++
++static bool mhi_sbl_fw_poll_force_transition = true;
++module_param_named(sbl_fw_poll_force_transition,
++		   mhi_sbl_fw_poll_force_transition, bool, 0644);
++MODULE_PARM_DESC(sbl_fw_poll_force_transition,
++		 "Enable fallback firmware-load polling for SBL/Mission state");
++
++/*
++ * Queue DEV_ST_TRANSITION_SBL when the device stays in SBL.  That creates the
++ * Sahara/BL MHI devices so userspace can serve the images.  The SDX55M never
++ * boots on its own (without a host SBL upload it never reaches MHI READY), so
++ * host-served images are the only path and this defaults to on.
++ */
++static bool mhi_sbl_fw_poll_sbl_transition = true;
++module_param_named(sbl_fw_poll_sbl_transition,
++		   mhi_sbl_fw_poll_sbl_transition, bool, 0644);
++MODULE_PARM_DESC(sbl_fw_poll_sbl_transition,
++		 "Queue the SBL transition when the device stays in SBL (host-served Sahara images)");
++
++static uint mhi_sbl_fw_poll_samples = 8;
++module_param_named(sbl_fw_poll_samples, mhi_sbl_fw_poll_samples, uint, 0644);
++MODULE_PARM_DESC(sbl_fw_poll_samples,
++		 "Number of SBL/Mission state samples taken after the firmware load");
++
+ /* Setup RDDM vector table for RDDM transfer and program RXVEC */
+ int mhi_rddm_prepare(struct mhi_controller *mhi_cntrl,
+ 		     struct image_info *img_info)
+@@ -471,6 +512,133 @@ static int mhi_load_image_bhie(struct mhi_controller *mhi_cntrl, const u8 *fw_da
+ 	return ret;
+ }
+ 
++void mhi_sbl_fw_poll(struct mhi_controller *mhi_cntrl)
++{
++	struct device *dev = &mhi_cntrl->mhi_dev->dev;
++	enum mhi_ee_type ee;
++	enum mhi_state state;
++	bool pending_transition, enter_m0;
++	unsigned long flags;
++	int i;
++
++	dev_info(dev, "Wait for device to enter SBL or Mission mode\n");
++
++	if (!mhi_sbl_fw_poll_force_transition) {
++		dev_info(dev, "Skipping firmware-load fallback poll\n");
++		return;
++	}
++
++	if (mhi_sbl_fw_poll_delay_ms)
++		msleep(mhi_sbl_fw_poll_delay_ms);
++
++	/* Baseline sample, also keeps the final log line well defined. */
++	ee = mhi_get_exec_env(mhi_cntrl);
++	state = mhi_get_mhi_state(mhi_cntrl);
++
++	/*
++	 * The device normally reports its new execution environment through a
++	 * BHI/MSI interrupt, which queues the matching state transition.  On
++	 * this modem that interrupt is not always delivered, so sample the
++	 * state a bounded number of times and queue the same transition the
++	 * interrupt would have queued.  Do not touch the PM state machine here
++	 * unless the device is in SBL and the PM state machine is not in M0:
++	 * a forced M0 transition leaves the SDX55M parked in SBL asking the
++	 * host for Sahara images instead of loading AMSS on its own.
++	 */
++	for (i = 0; i < mhi_sbl_fw_poll_samples; i++) {
++		spin_lock_irqsave(&mhi_cntrl->transition_lock, flags);
++		pending_transition = !list_empty(&mhi_cntrl->transition_list);
++		spin_unlock_irqrestore(&mhi_cntrl->transition_lock, flags);
++		if (pending_transition) {
++			dev_info(dev, "Device queued its own transition, leaving it to the PM state machine\n");
++			return;
++		}
++
++		ee = mhi_get_exec_env(mhi_cntrl);
++		state = mhi_get_mhi_state(mhi_cntrl);
++		dev_info(dev, "Polled device after firmware load (%d/%u): EE %s, state %s\n",
++			 i + 1, mhi_sbl_fw_poll_samples, TO_MHI_EXEC_STR(ee),
++			 mhi_state_str(state));
++
++		switch (ee) {
++		case MHI_EE_WFW:
++		case MHI_EE_AMSS:
++			dev_info(dev, "Device reached %s on its own, queuing mission mode\n",
++				 TO_MHI_EXEC_STR(ee));
++			mhi_queue_state_transition(mhi_cntrl,
++						   DEV_ST_TRANSITION_MISSION_MODE);
++			return;
++		case MHI_EE_SBL:
++			if (!mhi_sbl_fw_poll_sbl_transition)
++				break;
++
++			/*
++			 * The Sahara/BL clients can only use their channels once
++			 * the PM state machine is in M0.  DEV_ST_TRANSITION_SBL
++			 * does not move the PM state itself, because upstream
++			 * expects the device's own M0 event to have done it
++			 * already; that event is what never arrives here.
++			 */
++			read_lock_bh(&mhi_cntrl->pm_lock);
++			enter_m0 = state == MHI_STATE_M0 &&
++				   mhi_cntrl->pm_state != MHI_PM_M0;
++			read_unlock_bh(&mhi_cntrl->pm_lock);
++			if (enter_m0) {
++				dev_info(dev, "Device in SBL/M0, entering M0 for host-served images\n");
++				mhi_pm_m0_transition(mhi_cntrl);
++			}
++
++			dev_info(dev, "Device stays in SBL, queuing SBL transition\n");
++			mhi_queue_state_transition(mhi_cntrl,
++						   DEV_ST_TRANSITION_SBL);
++			return;
++		default:
++			break;
++		}
++
++		if (i + 1 < mhi_sbl_fw_poll_samples && mhi_sbl_fw_poll_delay_ms)
++			msleep(mhi_sbl_fw_poll_delay_ms);
++	}
++
++	dev_info(dev, "Device did not report a new execution environment (EE %s, state %s)\n",
++		 TO_MHI_EXEC_STR(ee), mhi_state_str(state));
++	return;
++}
++
++/**
++ * mhi_poll_ee_transition - queue the mission-mode transition the BHI
++ * interrupt never delivered
++ * @mhi_cntrl: MHI controller
++ *
++ * After the SBL has been served its last image it hands over to AMSS and the
++ * device expects the host to tear the SBL channels down and create the
++ * mission-mode ones.  Normally a BHI interrupt announces the new execution
++ * environment; this modem does not raise it, so a client that still holds an
++ * SBL channel open has to sample the EE itself.  The SBL -> AMSS handover
++ * happens once, so callers should stop polling after this returns true.
++ *
++ * Return: true if a mission-mode transition was queued.
++ */
++bool mhi_poll_ee_transition(struct mhi_controller *mhi_cntrl)
++{
++	enum mhi_ee_type ee;
++
++	if (!mhi_cntrl->bhi || !MHI_REG_ACCESS_VALID(mhi_cntrl->pm_state))
++		return false;
++
++	ee = mhi_get_exec_env(mhi_cntrl);
++	if (ee != MHI_EE_AMSS && ee != MHI_EE_WFW)
++		return false;
++
++	dev_info(&mhi_cntrl->mhi_dev->dev,
++		 "Polled device: EE %s, queuing mission mode\n",
++		 TO_MHI_EXEC_STR(ee));
++	mhi_queue_state_transition(mhi_cntrl, DEV_ST_TRANSITION_MISSION_MODE);
++
++	return true;
++}
++EXPORT_SYMBOL_GPL(mhi_poll_ee_transition);
++
+ void mhi_fw_load_handler(struct mhi_controller *mhi_cntrl)
+ {
+ 	const struct firmware *firmware = NULL;
+@@ -597,7 +765,7 @@ void mhi_fw_load_handler(struct mhi_controller *mhi_cntrl)
+ 		goto error_ready_state;
+ 	}
+ 
+-	dev_info(dev, "Wait for device to enter SBL or Mission mode\n");
++	mhi_sbl_fw_poll(mhi_cntrl);
+ 	return;
+ 
+ error_ready_state:
+diff --git a/drivers/bus/mhi/host/init.c b/drivers/bus/mhi/host/init.c
+index fd3050889..4ccf21234 100644
+--- a/drivers/bus/mhi/host/init.c
++++ b/drivers/bus/mhi/host/init.c
+@@ -9,6 +9,8 @@
+ #include <linux/device.h>
+ #include <linux/dma-direction.h>
+ #include <linux/dma-mapping.h>
++#include <linux/iommu.h>
++#include <linux/sizes.h>
+ #include <linux/idr.h>
+ #include <linux/interrupt.h>
+ #include <linux/list.h>
+@@ -392,6 +394,9 @@ static int mhi_init_dev_ctxt(struct mhi_controller *mhi_cntrl)
+ 		er_ctxt->rp = er_ctxt->wp = er_ctxt->rbase;
+ 		er_ctxt->rlen = cpu_to_le64(ring->len);
+ 		ring->ctxt_wp = &er_ctxt->wp;
++		dev_info(mhi_cntrl->cntrl_dev,
++			 "MHI-DBG er%u ring iova=0x%llx len=%zu\n",
++			 i, (unsigned long long)ring->iommu_base, ring->len);
+ 	}
+ 
+ 	/* Setup cmd context */
+@@ -421,10 +426,66 @@ static int mhi_init_dev_ctxt(struct mhi_controller *mhi_cntrl)
+ 		cmd_ctxt->rp = cmd_ctxt->wp = cmd_ctxt->rbase;
+ 		cmd_ctxt->rlen = cpu_to_le64(ring->len);
+ 		ring->ctxt_wp = &cmd_ctxt->wp;
++		dev_info(mhi_cntrl->cntrl_dev,
++			 "MHI-DBG cmd%u ring iova=0x%llx len=%zu\n",
++			 i, (unsigned long long)ring->iommu_base, ring->len);
+ 	}
+ 
+ 	mhi_cntrl->mhi_ctxt = mhi_ctxt;
+ 
++	dev_info(mhi_cntrl->cntrl_dev,
++		 "MHI-DBG ctxt chan=0x%llx er=0x%llx cmd=0x%llx iova=[0x%llx..0x%llx]\n",
++		 (unsigned long long)mhi_ctxt->chan_ctxt_addr,
++		 (unsigned long long)mhi_ctxt->er_ctxt_addr,
++		 (unsigned long long)mhi_ctxt->cmd_ctxt_addr,
++		 (unsigned long long)mhi_cntrl->iova_start,
++		 (unsigned long long)mhi_cntrl->iova_stop);
++
++	/*
++	 * The SDX55M firmware occasionally issues a stray DMA write to
++	 * 0x64100000 (the PCIe config/ECAM window) which the SMMU rejects
++	 * (translation fault) and derails AMSS bring-up.  Give that one IOVA a
++	 * harmless scratch page so the write lands instead of faulting.
++	 */
++	{
++		struct iommu_domain *dom =
++			iommu_get_domain_for_dev(mhi_cntrl->cntrl_dev);
++		dma_addr_t s_iova;
++		void *scratch;
++		phys_addr_t s_phys;
++		int mret;
++
++		if (!dom) {
++			dev_warn(mhi_cntrl->cntrl_dev,
++				 "MHI-SCRATCH: no iommu domain\n");
++		} else if (iommu_iova_to_phys(dom, 0x64100000UL)) {
++			/*
++			 * A probe after a device reset re-runs this init while the
++			 * SMMU still holds the mapping from the previous probe; the
++			 * old scratch page is still valid, so mapping again only
++			 * returns -EEXIST (and the lpae code warns while trying).
++			 * Skipping also avoids leaking a second 64K page per retry.
++			 */
++			dev_info(mhi_cntrl->cntrl_dev,
++				 "MHI-SCRATCH: 0x64100000 already mapped, skip\n");
++		} else if (!(scratch = dma_alloc_coherent(mhi_cntrl->cntrl_dev,
++							  SZ_64K, &s_iova,
++							  GFP_KERNEL))) {
++			dev_warn(mhi_cntrl->cntrl_dev,
++				 "MHI-SCRATCH: scratch alloc failed\n");
++		} else if (!(s_phys = iommu_iova_to_phys(dom, s_iova))) {
++			dev_warn(mhi_cntrl->cntrl_dev,
++				 "MHI-SCRATCH: no phys for 0x%llx\n",
++				 (unsigned long long)s_iova);
++		} else {
++			mret = iommu_map(dom, 0x64100000UL, s_phys, SZ_64K,
++					 IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
++			dev_info(mhi_cntrl->cntrl_dev,
++				 "MHI-SCRATCH: map 0x64100000 -> phys 0x%llx ret=%d\n",
++				 (unsigned long long)s_phys, mret);
++		}
++	}
++
+ 	return 0;
+ 
+ error_alloc_cmd:
+@@ -677,6 +738,10 @@ int mhi_init_chan_ctxt(struct mhi_controller *mhi_cntrl,
+ 	chan_ctxt->rp = chan_ctxt->wp = chan_ctxt->rbase;
+ 	chan_ctxt->rlen = cpu_to_le64(tre_ring->len);
+ 	tre_ring->ctxt_wp = &chan_ctxt->wp;
++	dev_info(mhi_cntrl->cntrl_dev,
++		 "MHI-DBG chan%u tre_ring iova=0x%llx len=%zu\n",
++		 mhi_chan->chan, (unsigned long long)tre_ring->iommu_base,
++		 tre_ring->len);
+ 
+ 	tre_ring->rp = tre_ring->wp = tre_ring->base;
+ 	buf_ring->rp = buf_ring->wp = buf_ring->base;
+diff --git a/drivers/bus/mhi/host/internal.h b/drivers/bus/mhi/host/internal.h
+index 7b0ee5e3a..857d67765 100644
+--- a/drivers/bus/mhi/host/internal.h
++++ b/drivers/bus/mhi/host/internal.h
+@@ -74,7 +74,13 @@ extern const char * const mhi_ee_str[MHI_EE_MAX];
+ 
+ #define MHI_IN_PBL(ee) (ee == MHI_EE_PBL || ee == MHI_EE_PTHRU || \
+ 			ee == MHI_EE_EDL)
+-#define MHI_POWER_UP_CAPABLE(ee) (MHI_IN_PBL(ee) || ee == MHI_EE_AMSS)
++/*
++ * SBL is accepted here as well: this modem is left in SBL by an earlier host
++ * session (the host serves its images over Sahara), and refusing to power up a
++ * device that is already in SBL makes every driver reload a dead end.
++ */
++#define MHI_POWER_UP_CAPABLE(ee) (MHI_IN_PBL(ee) || ee == MHI_EE_AMSS || \
++				  ee == MHI_EE_SBL)
+ #define MHI_FW_LOAD_CAPABLE(ee) (ee == MHI_EE_PBL || ee == MHI_EE_EDL)
+ #define MHI_IN_MISSION_MODE(ee) (ee == MHI_EE_AMSS || ee == MHI_EE_WFW || \
+ 				 ee == MHI_EE_FP)
+@@ -398,6 +404,9 @@ void mhi_reset_chan(struct mhi_controller *mhi_cntrl,
+ /* Event processing methods */
+ void mhi_ctrl_ev_task(unsigned long data);
+ void mhi_ev_task(unsigned long data);
++void mhi_poll_event_rings(struct mhi_controller *mhi_cntrl);
++bool mhi_poll_ee_transition(struct mhi_controller *mhi_cntrl);
++void mhi_sbl_fw_poll(struct mhi_controller *mhi_cntrl);
+ int mhi_process_data_event_ring(struct mhi_controller *mhi_cntrl,
+ 				struct mhi_event *mhi_event, u32 event_quota);
+ int mhi_process_ctrl_ev_ring(struct mhi_controller *mhi_cntrl,
+diff --git a/drivers/bus/mhi/host/main.c b/drivers/bus/mhi/host/main.c
+index 4d4583962..6c61b76a6 100644
+--- a/drivers/bus/mhi/host/main.c
++++ b/drivers/bus/mhi/host/main.c
+@@ -17,6 +17,213 @@
+ #include "internal.h"
+ #include "trace.h"
+ 
++/*
++ * SDX55M SBL workarounds, ported from the lmi tree where the same modem
++ * firmware needed them.
++ *
++ * The SBL batches several DL TREs into a single completion event: the event
++ * points at the last TRE of the batch, so dev_rp ends up more than one element
++ * ahead of tre_ring->rp.  Upstream treats that as a corrupt event and bails out
++ * *without* advancing tre_ring->rp.  The DL ring then stays stuck at that
++ * element, the device sees a full ring and stops asking for data for the rest
++ * of the session - which looks exactly like a dead modem even though the MHI
++ * command path (RESET/START) still answers.
++ */
++static bool mhi_is_sahara_chan(const struct mhi_chan *mhi_chan)
++{
++	return mhi_chan && mhi_chan->name && !strcmp(mhi_chan->name, "SAHARA");
++}
++
++static bool mhi_is_sbl_boot_chan(const struct mhi_chan *mhi_chan)
++{
++	return mhi_is_sahara_chan(mhi_chan) ||
++		(mhi_chan && mhi_chan->name && !strcmp(mhi_chan->name, "BL"));
++}
++
++static bool mhi_sbl_accept_multi_tre_completion = true;
++module_param_named(sbl_accept_multi_tre_completion,
++		   mhi_sbl_accept_multi_tre_completion, bool, 0644);
++MODULE_PARM_DESC(sbl_accept_multi_tre_completion,
++		 "Accept downstream-style multi-TRE completions on SBL boot channels");
++
++static bool mhi_sbl_bad_tre_ring_db;
++module_param_named(sbl_bad_tre_ring_db, mhi_sbl_bad_tre_ring_db, bool, 0644);
++MODULE_PARM_DESC(sbl_bad_tre_ring_db,
++		 "Re-ring SBL boot channel doorbell after BAD_TRE events");
++
++static bool mhi_sbl_bad_tre_complete;
++module_param_named(sbl_bad_tre_complete,
++		   mhi_sbl_bad_tre_complete, bool, 0644);
++MODULE_PARM_DESC(sbl_bad_tre_complete,
++		 "Complete current SBL BAD_TRE as a failed transfer and advance channel rings");
++
++static bool mhi_sbl_event_ring_db_always;
++module_param_named(sbl_event_ring_db_always,
++		   mhi_sbl_event_ring_db_always, bool, 0644);
++MODULE_PARM_DESC(sbl_event_ring_db_always,
++		 "Re-ring SBL event ring doorbells after data event polling even when no events were consumed");
++
++static bool mhi_sbl_rx_trace = true;
++module_param_named(sbl_rx_trace, mhi_sbl_rx_trace, bool, 0644);
++MODULE_PARM_DESC(sbl_rx_trace,
++		 "Trace every RX TRE delivered on SBL boot channels (bring-up diagnostic)");
++
++static bool mhi_sbl_ring_dump = true;
++module_param_named(sbl_ring_dump, mhi_sbl_ring_dump, bool, 0644);
++MODULE_PARM_DESC(sbl_ring_dump,
++		 "Dump event/TRE/buffer ring indices around blank RX packets on SBL boot channels");
++
++static bool mhi_sbl_ul_trace = true;
++module_param_named(sbl_ul_trace, mhi_sbl_ul_trace, bool, 0644);
++MODULE_PARM_DESC(sbl_ul_trace,
++		 "Trace every host to device completion on SBL boot channels (bring-up diagnostic)");
++
++static unsigned long mhi_sbl_ring_idle_dump;
++
++/*
++ * Fresh client buffers are zero-filled, so "all zeros" cannot tell a device
++ * that wrote nothing from one that wrote zeros.  Fill every DL buffer with a
++ * marker that also encodes the buffer ring slot it lives in: a slot that no
++ * longer matches its own marker was written by the device, and the marker
++ * still tells us which slot it is even after the ring moved on.  That is what
++ * separates "the device wrote nothing" from "the device wrote into a
++ * different slot than the one its completion event named".
++ */
++static bool mhi_sbl_rx_poison = true;
++module_param_named(sbl_rx_poison, mhi_sbl_rx_poison, bool, 0644);
++MODULE_PARM_DESC(sbl_rx_poison,
++		 "Fill SBL DL buffers with a per-slot marker before queueing them to the device (diagnostic; makes a blank packet fatal to clients that reject unknown commands)");
++
++#define MHI_SBL_POISON_TAG	0xAA000000u
++#define MHI_SBL_POISON_SEQ	0xffu
++
++static unsigned int mhi_sbl_ring_idx(struct mhi_ring *ring, void *p);
++
++static u32 mhi_sbl_poison_word(unsigned int idx, unsigned int word)
++{
++	return MHI_SBL_POISON_TAG | ((idx & 0xffu) << 8) |
++	       (word & MHI_SBL_POISON_SEQ);
++}
++
++static void mhi_sbl_poison_buf(struct mhi_ring *buf_ring,
++			       struct mhi_buf_info *buf_info)
++{
++	unsigned int idx, i, n;
++	u32 *w = buf_info->v_addr;
++
++	if (!buf_info->len || !w)
++		return;
++
++	idx = mhi_sbl_ring_idx(buf_ring, buf_info);
++	n = buf_info->len / sizeof(*w);
++	for (i = 0; i < n; i++)
++		w[i] = mhi_sbl_poison_word(idx, i);
++}
++
++/*
++ * Number of words in a slot that no longer carry their marker, i.e. that the
++ * device wrote over.  Zero means the device never touched this slot.  Without
++ * the marker a Sahara packet can still never be all zeros, so a non-zero word
++ * is the same answer there.
++ */
++static unsigned int mhi_sbl_buf_written(struct mhi_ring *buf_ring,
++					struct mhi_buf_info *buf_info,
++					unsigned int *first_word)
++{
++	unsigned int idx, i, n, hit = 0;
++	const u32 *w = buf_info->cb_buf;
++
++	if (!w || buf_info->len < 4)
++		return 0;
++
++	idx = mhi_sbl_ring_idx(buf_ring, buf_info);
++	n = buf_info->len / sizeof(*w);
++	for (i = 0; i < n; i++) {
++		u32 expect = mhi_sbl_rx_poison ? mhi_sbl_poison_word(idx, i) : 0;
++
++		if (w[i] == expect)
++			continue;
++		if (!hit && first_word)
++			*first_word = i;
++		hit++;
++	}
++
++	return hit;
++}
++
++static bool mhi_sahara_event_ring_used(struct mhi_controller *mhi_cntrl,
++				       u32 er_index)
++{
++	struct mhi_chan *mhi_chan;
++	u32 i;
++
++	for (i = 0; i < mhi_cntrl->max_chan; i++) {
++		mhi_chan = &mhi_cntrl->mhi_chan[i];
++		if (mhi_chan->configured && mhi_chan->er_index == er_index &&
++		    mhi_is_sbl_boot_chan(mhi_chan))
++			return true;
++	}
++
++	return false;
++}
++
++#define MHI_SBL_SAHARA_MIN_LEN		8
++#define MHI_SBL_SAHARA_MAX_LEN		4096
++#define MHI_SBL_SAHARA_CMD_HELLO	1
++#define MHI_SBL_SAHARA_CMD_READ_DATA	3
++#define MHI_SBL_SAHARA_CMD_END_IMAGE	4
++#define MHI_SBL_SAHARA_CMD_DONE_RESP	6
++#define MHI_SBL_SAHARA_CMD_RESET_RESP	8
++#define MHI_SBL_SAHARA_CMD_READY	11
++#define MHI_SBL_SAHARA_CMD_EXEC_RESP	14
++
++static bool mhi_sbl_sahara_len_valid(u32 cmd, u32 pkt_len)
++{
++	switch (cmd) {
++	case MHI_SBL_SAHARA_CMD_HELLO:
++		return pkt_len == 48;
++	case MHI_SBL_SAHARA_CMD_READ_DATA:
++		return pkt_len == 20;
++	case MHI_SBL_SAHARA_CMD_END_IMAGE:
++		return pkt_len == 16;
++	case MHI_SBL_SAHARA_CMD_DONE_RESP:
++		return pkt_len == 12;
++	case MHI_SBL_SAHARA_CMD_RESET_RESP:
++	case MHI_SBL_SAHARA_CMD_READY:
++		return pkt_len == 8;
++	case MHI_SBL_SAHARA_CMD_EXEC_RESP:
++		return pkt_len == 16;
++	default:
++		return false;
++	}
++}
++
++/*
++ * A TRE that the device filled but did not reference in the completion event
++ * carries no length, so take it from the Sahara header the device wrote into
++ * the buffer.  Anything that does not parse as a well formed Sahara packet is
++ * dropped instead of being handed to the client as a full-size buffer.
++ */
++static u16 mhi_sbl_infer_rx_len(const struct mhi_buf_info *buf_info,
++				const __le32 **out_words)
++{
++	const __le32 *words = buf_info->cb_buf;
++	u32 cmd, pkt_len;
++
++	*out_words = words;
++	if (!words || buf_info->len < MHI_SBL_SAHARA_MIN_LEN)
++		return 0;
++
++	cmd = le32_to_cpu(words[0]);
++	pkt_len = le32_to_cpu(words[1]);
++
++	if (!mhi_sbl_sahara_len_valid(cmd, pkt_len) ||
++	    pkt_len > buf_info->len || pkt_len > MHI_SBL_SAHARA_MAX_LEN)
++		return 0;
++
++	return pkt_len;
++}
++
+ int __must_check mhi_read_reg(struct mhi_controller *mhi_cntrl,
+ 			      void __iomem *base, u32 offset, u32 *out)
+ {
+@@ -571,6 +778,362 @@ static void mhi_recycle_ev_ring_element(struct mhi_controller *mhi_cntrl,
+ 	smp_wmb();
+ }
+ 
++/*
++ * Ring-state dump for the SBL boot channel.
++ *
++ * "The device says it wrote 20 bytes but the buffer is all zeros" has three
++ * very different causes and the packet trace alone cannot tell them apart:
++ *
++ *   - the device consumed a different TRE than the host thinks it did;
++ *     ch_ctxt->rp is written by the device, so it is the only ground truth
++ *     for how far the device has walked the DL TRE ring,
++ *   - the host fell behind on completion events, so it pairs an event with a
++ *     stale TRE (er dev rp vs host rp drift),
++ *   - the device put the payload into a different buffer than the one the
++ *     TRE names.
++ *
++ * Every pointer is printed as an element index so drift is visible at a
++ * glance, and for a blank packet the first bytes of the next few queued
++ * buffers are dumped as well: if the payload shows up one buffer later, the
++ * device is off by one on its own buffer bookkeeping rather than mute.
++ */
++static unsigned int mhi_sbl_ring_idx(struct mhi_ring *ring, void *p)
++{
++	if (!ring->base || !ring->el_size)
++		return 0;
++
++	return (unsigned int)(((u8 *)p - (u8 *)ring->base) / ring->el_size);
++}
++
++/*
++ * Rings are freed (base = NULL) as soon as a channel is unprepared, while
++ * configured/ch_state can still look alive for a moment.  Every walk of a
++ * ring has to prove the ring still exists first - dereferencing a freed ring
++ * is what turned the first version of this diagnostic into a boot panic.
++ */
++static bool mhi_sbl_ring_live(struct mhi_ring *ring)
++{
++	return ring->base && ring->el_size && ring->elements;
++}
++
++static bool mhi_sbl_chan_live(struct mhi_chan *mhi_chan)
++{
++	return mhi_chan && mhi_chan->ch_state == MHI_CH_STATE_ENABLED &&
++	       mhi_sbl_ring_live(&mhi_chan->buf_ring) &&
++	       mhi_sbl_ring_live(&mhi_chan->tre_ring);
++}
++
++static struct mhi_chan *mhi_sbl_chan_for_er(struct mhi_controller *mhi_cntrl,
++					    u32 er_index)
++{
++	struct mhi_chan *fallback = NULL;
++	u32 i;
++
++	for (i = 0; i < mhi_cntrl->max_chan; i++) {
++		struct mhi_chan *mhi_chan = &mhi_cntrl->mhi_chan[i];
++
++		if (!mhi_chan->configured || mhi_chan->er_index != er_index ||
++		    !mhi_is_sbl_boot_chan(mhi_chan) ||
++		    !mhi_sbl_chan_live(mhi_chan))
++			continue;
++
++		/* The DL side is the one whose rings carry the packets. */
++		if (mhi_is_sahara_chan(mhi_chan) &&
++		    mhi_chan->dir == DMA_FROM_DEVICE)
++			return mhi_chan;
++
++		if (!fallback)
++			fallback = mhi_chan;
++	}
++
++	return fallback;
++}
++
++/*
++ * Walk every slot and report the ones the device did write into.  A
++ * completion whose own slot still carries its marker while another slot holds
++ * a Sahara packet means the device wrote into a different slot than the one
++ * its event named; if no slot lost its marker, the device wrote nothing at
++ * all.
++ */
++static void mhi_sbl_scan_buffers(struct mhi_controller *mhi_cntrl,
++				 struct mhi_chan *mhi_chan, const char *tag)
++{
++	struct device *dev = &mhi_cntrl->mhi_dev->dev;
++	struct mhi_ring *buf_ring = &mhi_chan->buf_ring;
++	unsigned int n = buf_ring->elements, found = 0, dirty = 0, k;
++	unsigned int rp, wp, queued;
++
++	if (!mhi_sbl_ring_live(buf_ring))
++		return;
++
++	/* Only the slots still handed to the device can hold a fresh payload. */
++	rp = mhi_sbl_ring_idx(buf_ring, buf_ring->rp);
++	wp = mhi_sbl_ring_idx(buf_ring, buf_ring->wp);
++	queued = (wp + n - rp) % n;
++
++	for (k = 0; k < queued && found < 8; k++) {
++		unsigned int i = (rp + k) % n;
++		struct mhi_buf_info *buf_info;
++		unsigned int first = 0, hit;
++		const u32 *w;
++
++		buf_info = (struct mhi_buf_info *)((u8 *)buf_ring->base +
++						   i * buf_ring->el_size);
++		w = buf_info->cb_buf;
++		if (!w || buf_info->len < 4)
++			continue;
++
++		hit = mhi_sbl_buf_written(buf_ring, buf_info, &first);
++		if (!hit)
++			continue;
++
++		dirty++;
++		dev_info(dev,
++			 "SBL %s buf idx %u p_addr 0x%llx wrote %u words from +%u: %08x %08x %08x %08x %08x %08x\n",
++			 tag, i, (unsigned long long)buf_info->p_addr, hit, first,
++			 w[first], first + 1 < buf_info->len / 4 ? w[first + 1] : 0,
++			 first + 2 < buf_info->len / 4 ? w[first + 2] : 0,
++			 first + 3 < buf_info->len / 4 ? w[first + 3] : 0,
++			 first + 4 < buf_info->len / 4 ? w[first + 4] : 0,
++			 first + 5 < buf_info->len / 4 ? w[first + 5] : 0);
++		found++;
++	}
++
++	if (!dirty)
++		dev_warn(dev,
++			 "SBL %s none of the %u queued slots was written: the device completed a transfer it never performed\n",
++			 tag, queued);
++}
++
++static unsigned int mhi_sbl_dev_idx(struct mhi_ring *ring, u64 addr)
++{
++	if (!addr || !is_valid_ring_ptr(ring, addr))
++		return ~0U;
++
++	return mhi_sbl_ring_idx(ring, mhi_to_virtual(ring, addr));
++}
++
++static void mhi_sbl_dump_buf(struct mhi_controller *mhi_cntrl,
++			     struct mhi_chan *mhi_chan, const char *tag,
++			     int offset)
++{
++	struct device *dev = &mhi_cntrl->mhi_dev->dev;
++	struct mhi_ring *buf_ring = &mhi_chan->buf_ring;
++	unsigned int n = buf_ring->elements;
++	unsigned int rp = mhi_sbl_ring_idx(buf_ring, buf_ring->rp);
++	unsigned int idx;
++	struct mhi_buf_info *buf_info;
++	const __le32 *w;
++
++	idx = (rp + n + offset) % n;
++	buf_info = (struct mhi_buf_info *)((u8 *)buf_ring->base +
++					   idx * buf_ring->el_size);
++	w = buf_info->cb_buf;
++	if (!w)
++		return;
++
++	dev_info(dev,
++		 "SBL rings %s buf %+d idx %u p_addr 0x%llx len %zu words %08x %08x %08x %08x %08x %08x\n",
++		 tag, offset, idx, (unsigned long long)buf_info->p_addr,
++		 buf_info->len,
++		 buf_info->len >= 4 ? le32_to_cpu(w[0]) : 0,
++		 buf_info->len >= 8 ? le32_to_cpu(w[1]) : 0,
++		 buf_info->len >= 12 ? le32_to_cpu(w[2]) : 0,
++		 buf_info->len >= 16 ? le32_to_cpu(w[3]) : 0,
++		 buf_info->len >= 20 ? le32_to_cpu(w[4]) : 0,
++		 buf_info->len >= 24 ? le32_to_cpu(w[5]) : 0);
++}
++
++/*
++ * A blank packet is either a device that wrote the payload late (the host
++ * read the buffer before the write landed) or one that never wrote it.  Keep
++ * the buffer address around and re-read it on the next idle dumps: if the
++ * words turn non-zero, the payload did arrive, just after the completion.
++ */
++static void *mhi_sbl_quarantine_buf;
++static unsigned long mhi_sbl_quarantine_jiffies;
++static unsigned int mhi_sbl_quarantine_left;
++
++static void mhi_sbl_quarantine_scan(struct mhi_controller *mhi_cntrl,
++				    struct mhi_chan *mhi_chan)
++{
++	struct device *dev = &mhi_cntrl->mhi_dev->dev;
++	struct mhi_ring *buf_ring = &mhi_chan->buf_ring;
++	unsigned int n = buf_ring->elements, i, rp;
++
++	if (!mhi_sbl_quarantine_buf || !mhi_sbl_quarantine_left ||
++	    !mhi_sbl_ring_live(buf_ring))
++		return;
++
++	rp = mhi_sbl_ring_idx(buf_ring, buf_ring->rp);
++	for (i = 0; i < n; i++) {
++		unsigned int idx = (rp + i) % n;
++		struct mhi_buf_info *buf_info;
++		const __le32 *w;
++
++		buf_info = (struct mhi_buf_info *)((u8 *)buf_ring->base +
++						   idx * buf_ring->el_size);
++		if (buf_info->cb_buf != mhi_sbl_quarantine_buf)
++			continue;
++
++		/*
++		 * The first read cached the zeros.  Sync again or this would
++		 * report the cache contents forever, not DRAM.
++		 */
++		if (buf_info->p_addr && !buf_info->pre_mapped)
++			dma_sync_single_for_cpu(mhi_cntrl->cntrl_dev,
++						buf_info->p_addr, buf_info->len,
++						DMA_FROM_DEVICE);
++
++		w = buf_info->cb_buf;
++		dev_info(dev,
++			 "SBL quarantine +%ums idx %u p_addr 0x%llx len %zu words %08x %08x %08x %08x %08x %08x\n",
++			 jiffies_to_msecs(jiffies - mhi_sbl_quarantine_jiffies),
++			 idx, (unsigned long long)buf_info->p_addr,
++			 buf_info->len,
++			 w && buf_info->len >= 4 ? le32_to_cpu(w[0]) : 0,
++			 w && buf_info->len >= 8 ? le32_to_cpu(w[1]) : 0,
++			 w && buf_info->len >= 12 ? le32_to_cpu(w[2]) : 0,
++			 w && buf_info->len >= 16 ? le32_to_cpu(w[3]) : 0,
++			 w && buf_info->len >= 20 ? le32_to_cpu(w[4]) : 0,
++			 w && buf_info->len >= 24 ? le32_to_cpu(w[5]) : 0);
++		break;
++	}
++
++	if (!--mhi_sbl_quarantine_left)
++		mhi_sbl_quarantine_buf = NULL;
++}
++
++/*
++ * Measure how late the payload can be: after the completion event the buffer
++ * has been unmapped (so the CPU sees DRAM, not a stale line), so re-reading it
++ * a few hundred microseconds later tells us whether the device simply wrote
++ * the packet after ringing the doorbell.
++ */
++static void mhi_sbl_probe_blank(struct mhi_controller *mhi_cntrl,
++				struct mhi_chan *mhi_chan,
++				struct mhi_buf_info *buf_info)
++{
++	const __le32 *w = buf_info->cb_buf;
++	unsigned int i;
++
++	if (!w || buf_info->len < 8)
++		return;
++
++	for (i = 1; i <= 5; i++) {
++		unsigned int first = 0;
++
++		udelay(200);
++		if (mhi_sbl_buf_written(&mhi_chan->buf_ring, buf_info, &first)) {
++			dev_warn(&mhi_cntrl->mhi_dev->dev,
++				 "SBL blank RX filled in after %u us: from +%u words %08x %08x %08x %08x\n",
++				 i * 200, first, w[first],
++				 first + 1 < buf_info->len / 4 ? w[first + 1] : 0,
++				 first + 2 < buf_info->len / 4 ? w[first + 2] : 0,
++				 first + 3 < buf_info->len / 4 ? w[first + 3] : 0);
++			return;
++		}
++	}
++
++	dev_warn(&mhi_cntrl->mhi_dev->dev,
++		 "SBL blank RX still untouched after 1 ms (buf 0x%llx len %zu)\n",
++		 (unsigned long long)buf_info->p_addr, buf_info->len);
++}
++
++static void mhi_sbl_dump_ring_state(struct mhi_controller *mhi_cntrl,
++				    struct mhi_chan *mhi_chan,
++				    const char *tag, int first, u32 nbuf)
++{
++	struct device *dev = &mhi_cntrl->mhi_dev->dev;
++	struct mhi_ring *buf_ring = &mhi_chan->buf_ring;
++	struct mhi_ring *tre_ring = &mhi_chan->tre_ring;
++	struct mhi_event *mhi_event;
++	struct mhi_ring *ev_ring;
++	struct mhi_event_ctxt *er_ctxt;
++	struct mhi_chan_ctxt *ch_ctxt;
++	u32 i;
++
++	if (!mhi_cntrl->mhi_ctxt ||
++	    mhi_chan->er_index >= mhi_cntrl->total_ev_rings ||
++	    !mhi_sbl_chan_live(mhi_chan))
++		return;
++
++	mhi_event = &mhi_cntrl->mhi_event[mhi_chan->er_index];
++	ev_ring = &mhi_event->ring;
++	er_ctxt = &mhi_cntrl->mhi_ctxt->er_ctxt[mhi_chan->er_index];
++	ch_ctxt = &mhi_cntrl->mhi_ctxt->chan_ctxt[mhi_chan->chan];
++
++	dev_info(dev,
++		 "SBL rings %s chan %u er%u er_dev_rp %u er_host_rp %u er_host_wp %u/%u tre_dev_rp %u tre_host_rp %u tre_host_wp %u/%u buf_host_rp %u buf_host_wp %u/%u\n",
++		 tag, mhi_chan->chan, mhi_chan->er_index,
++		 mhi_sbl_dev_idx(ev_ring, le64_to_cpu(er_ctxt->rp)),
++		 mhi_sbl_ring_idx(ev_ring, ev_ring->rp),
++		 mhi_sbl_ring_idx(ev_ring, ev_ring->wp),
++		 (unsigned int)ev_ring->elements,
++		 mhi_sbl_dev_idx(tre_ring, le64_to_cpu(ch_ctxt->rp)),
++		 mhi_sbl_ring_idx(tre_ring, tre_ring->rp),
++		 mhi_sbl_ring_idx(tre_ring, tre_ring->wp),
++		 (unsigned int)tre_ring->elements,
++		 mhi_sbl_ring_idx(buf_ring, buf_ring->rp),
++		 mhi_sbl_ring_idx(buf_ring, buf_ring->wp),
++		 (unsigned int)buf_ring->elements);
++
++	for (i = 0; i < nbuf; i++)
++		mhi_sbl_dump_buf(mhi_cntrl, mhi_chan, tag, first + (int)i);
++}
++
++/*
++ * The SBL sometimes rings the completion doorbell before its payload write
++ * has landed in host memory.  The host then invalidates the buffer's cache
++ * lines, reads zeros, and caches those zeros - so the packet never appears,
++ * even seconds later, even though the device did write it.
++ *
++ * Peek at the packet while it is still mapped (a single sync, cheap enough to
++ * do on every packet) and, if it reads as zero, sync-and-retry for a few
++ * hundred microseconds before giving up.
++ */
++#define MHI_SBL_RX_RESYNC_TRIES	20
++#define MHI_SBL_RX_RESYNC_US	500
++
++static void mhi_sbl_rx_resync(struct mhi_controller *mhi_cntrl,
++			      struct mhi_chan *mhi_chan,
++			      struct mhi_buf_info *buf_info)
++{
++	const __le32 *w = buf_info->cb_buf;
++	unsigned int i;
++
++	if (!w || buf_info->len < 8 ||
++	    mhi_cntrl->map_single != mhi_map_single_no_bb)
++		return;
++
++	for (i = 0; ; i++) {
++		dma_sync_single_for_cpu(mhi_cntrl->cntrl_dev, buf_info->p_addr,
++					buf_info->len, DMA_FROM_DEVICE);
++		/*
++		 * Judge by the per-slot marker, not "non-zero": with
++		 * sbl_rx_poison the buffer is pre-filled with a non-zero
++		 * marker, so a plain non-zero test fired on the marker itself
++		 * and never actually waited for the device's write.  A slot
++		 * that no longer matches its own marker was written.
++		 */
++		if (mhi_sbl_buf_written(&mhi_chan->buf_ring, buf_info, NULL))
++			break;
++		if (i == MHI_SBL_RX_RESYNC_TRIES)
++			break;
++		udelay(MHI_SBL_RX_RESYNC_US);
++	}
++
++	if (i)
++		dev_warn(&mhi_cntrl->mhi_dev->dev,
++			 "SBL RX resync %u us: words %08x %08x %08x %08x %08x\n",
++			 i * MHI_SBL_RX_RESYNC_US,
++			 le32_to_cpu(w[0]), le32_to_cpu(w[1]),
++			 buf_info->len >= 12 ? le32_to_cpu(w[2]) : 0,
++			 buf_info->len >= 16 ? le32_to_cpu(w[3]) : 0,
++			 buf_info->len >= 20 ? le32_to_cpu(w[4]) : 0);
++}
++
+ static int parse_xfer_event(struct mhi_controller *mhi_cntrl,
+ 			    struct mhi_ring_element *event,
+ 			    struct mhi_chan *mhi_chan)
+@@ -599,8 +1162,19 @@ static int parse_xfer_event(struct mhi_controller *mhi_cntrl,
+ 	else
+ 		read_lock_bh(&mhi_chan->lock);
+ 
+-	if (mhi_chan->ch_state != MHI_CH_STATE_ENABLED)
++	if (mhi_chan->ch_state != MHI_CH_STATE_ENABLED) {
++		/*
++		 * A disabled channel drops the event without touching the TRE
++		 * ring, which is indistinguishable from a silent device in the
++		 * client log.  Say so once per second.
++		 */
++		if (mhi_is_sbl_boot_chan(mhi_chan))
++			dev_warn_ratelimited(dev,
++					     "SBL channel %u event 0x%x dropped, ch_state=%d\n",
++					     mhi_chan->chan, ev_code,
++					     mhi_chan->ch_state);
+ 		goto end_process_tx_event;
++	}
+ 
+ 	switch (ev_code) {
+ 	case MHI_EV_CC_OVERFLOW:
+@@ -611,6 +1185,7 @@ static int parse_xfer_event(struct mhi_controller *mhi_cntrl,
+ 		struct mhi_ring_element *local_rp, *ev_tre;
+ 		void *dev_rp, *next_rp;
+ 		struct mhi_buf_info *buf_info;
++		bool accepted_multi_tre_completion = false;
+ 		u16 xfer_len;
+ 
+ 		if (!is_valid_ring_ptr(tre_ring, ptr)) {
+@@ -633,28 +1208,156 @@ static int parse_xfer_event(struct mhi_controller *mhi_cntrl,
+ 		if (next_rp >= tre_ring->base + tre_ring->len)
+ 			next_rp = tre_ring->base;
+ 		if (dev_rp != next_rp && !MHI_TRE_DATA_GET_CHAIN(local_rp)) {
+-			dev_err(&mhi_cntrl->mhi_dev->dev,
+-				"Event element points to an unexpected TRE\n");
+-			break;
++			if (mhi_is_sbl_boot_chan(mhi_chan) &&
++			    mhi_sbl_accept_multi_tre_completion) {
++				accepted_multi_tre_completion = true;
++				dev_warn(&mhi_cntrl->mhi_dev->dev,
++					 "SBL channel %u accepting multi-TRE completion ptr 0x%llx local_rp 0x%llx dev_rp 0x%llx\n",
++					 mhi_chan->chan, (unsigned long long)ptr,
++					 (unsigned long long)(tre_ring->iommu_base +
++						((u8 *)local_rp - (u8 *)tre_ring->base)),
++					 (unsigned long long)(tre_ring->iommu_base +
++						((u8 *)dev_rp - (u8 *)tre_ring->base)));
++			} else {
++				dev_err(&mhi_cntrl->mhi_dev->dev,
++					"Event element points to an unexpected TRE\n");
++				break;
++			}
+ 		}
+ 
+ 		while (local_rp != dev_rp) {
++			const __le32 *inferred_words = NULL;
++			bool skipped_tre;
++			bool blank_rx = false;
++
+ 			buf_info = buf_ring->rp;
++			skipped_tre = accepted_multi_tre_completion &&
++				      local_rp != ev_tre;
+ 			/* If it's the last TRE, get length from the event */
+ 			if (local_rp == ev_tre)
+ 				xfer_len = MHI_TRE_GET_EV_LEN(event);
++			else if (skipped_tre)
++				xfer_len = 0;
+ 			else
+ 				xfer_len = buf_info->len;
+ 
++			/*
++			 * Give the device's payload write a chance to land before
++			 * the buffer is unmapped and its contents trusted.  A TRE
++			 * the device skipped carries no payload, so skip it here
++			 * too instead of stalling a millisecond for nothing.
++			 */
++			if (mhi_is_sbl_boot_chan(mhi_chan) &&
++			    mhi_chan->dir == DMA_FROM_DEVICE && !skipped_tre)
++				mhi_sbl_rx_resync(mhi_cntrl, mhi_chan, buf_info);
++
+ 			/* Unmap if it's not pre-mapped by client */
+ 			if (likely(!buf_info->pre_mapped))
+ 				mhi_cntrl->unmap_single(mhi_cntrl, buf_info);
+-
+ 			result.buf_addr = buf_info->cb_buf;
+ 
++			if (skipped_tre && mhi_chan->dir == DMA_FROM_DEVICE) {
++				xfer_len = mhi_sbl_infer_rx_len(buf_info,
++								&inferred_words);
++				if (inferred_words &&
++				    buf_info->len >= MHI_SBL_SAHARA_MIN_LEN)
++					dev_warn(dev,
++						 "SBL channel %u skipped RX TRE cmd %u pkt_len %u inferred_len %u buf_len %zu\n",
++						 mhi_chan->chan,
++						 le32_to_cpu(inferred_words[0]),
++						 le32_to_cpu(inferred_words[1]),
++						 xfer_len, buf_info->len);
++			}
++
++			if (mhi_sbl_rx_trace && mhi_is_sbl_boot_chan(mhi_chan) &&
++			    mhi_chan->dir == DMA_FROM_DEVICE) {
++				const __le32 *tw = buf_info->cb_buf;
++				const struct mhi_ring_element *dbg_tre = local_rp;
++				u32 w[6] = { 0, 0, 0, 0, 0, 0 };
++				int k;
++
++				for (k = 0; k < ARRAY_SIZE(w); k++)
++					if (tw && buf_info->len >= (k + 1) * 4)
++						w[k] = le32_to_cpu(tw[k]);
++
++				dev_info(dev,
++					 "SBL RX TRE chan %u buf_idx %ld off 0x%llx ev_off 0x%llx skipped %u xfer_len %u buf_len %zu p_addr 0x%llx tre_dw0 0x%x tre_ptr 0x%llx premap %u words %u %u %u %u %u %u\n",
++					 mhi_chan->chan,
++					 ((u8 *)buf_info - (u8 *)buf_ring->base) /
++						(long)buf_ring->el_size,
++					 (unsigned long long)(tre_ring->iommu_base +
++						((u8 *)local_rp - (u8 *)tre_ring->base)),
++					 (unsigned long long)(tre_ring->iommu_base +
++						((u8 *)ev_tre - (u8 *)tre_ring->base)),
++					 skipped_tre, xfer_len, buf_info->len,
++					 (unsigned long long)buf_info->p_addr,
++					 le32_to_cpu(dbg_tre->dword[0]),
++					 (unsigned long long)le64_to_cpu(dbg_tre->ptr),
++					 buf_info->pre_mapped,
++					 w[0], w[1], w[2], w[3], w[4], w[5]);
++
++				/*
++				 * A completed transfer whose own slot still
++				 * carries its marker is either a device that
++				 * never wrote (and aborted) or one that wrote
++				 * into another slot.  Capture the ring pointers
++				 * before the rings move so the state that
++				 * produced the packet is preserved.
++				 */
++				if (mhi_sbl_rx_poison)
++					blank_rx = xfer_len >= 8 && tw &&
++						   !mhi_sbl_buf_written(buf_ring,
++									buf_info, NULL);
++				else
++					/* A Sahara packet is never all zeros. */
++					blank_rx = xfer_len >= 8 && !w[0] && !w[1];
++				if (blank_rx && mhi_sbl_ring_dump) {
++					dev_warn(dev,
++						 "SBL blank RX ev_code 0x%x chid %u ev_ptr 0x%llx ev_len %u slot %ld\n",
++						 ev_code, MHI_TRE_GET_EV_CHID(event),
++						 (unsigned long long)MHI_TRE_GET_EV_PTR(event),
++						 MHI_TRE_GET_EV_LEN(event),
++						 ((u8 *)buf_info - (u8 *)buf_ring->base) /
++							(long)buf_ring->el_size);
++					/* buf -1: did the payload land one slot early? */
++					mhi_sbl_dump_ring_state(mhi_cntrl, mhi_chan,
++								"blank-before", -1, 5);
++					mhi_sbl_quarantine_buf = buf_info->cb_buf;
++					mhi_sbl_quarantine_jiffies = jiffies;
++					mhi_sbl_quarantine_left = 3;
++					mhi_sbl_scan_buffers(mhi_cntrl, mhi_chan,
++							     "blank-written");
++					mhi_sbl_probe_blank(mhi_cntrl, mhi_chan,
++							    buf_info);
++				}
++			}
++
++			/*
++			 * Host to device completions: without them there is no way
++			 * to tell "the SBL got our bytes and still went quiet"
++			 * from "our bytes never left the ring".
++			 */
++			if (mhi_sbl_ul_trace && mhi_is_sbl_boot_chan(mhi_chan) &&
++			    mhi_chan->dir == DMA_TO_DEVICE)
++				dev_info(dev,
++					 "SBL UL done chan %u ev_code 0x%x ev_len %u tre_rp %u tre_wp %u\n",
++					 mhi_chan->chan, ev_code,
++					 MHI_TRE_GET_EV_LEN(event),
++					 mhi_sbl_ring_idx(tre_ring, tre_ring->rp),
++					 mhi_sbl_ring_idx(tre_ring, tre_ring->wp));
++
+ 			/* truncate to buf len if xfer_len is larger */
+ 			result.bytes_xferd =
+ 				min_t(u16, xfer_len, buf_info->len);
++			/*
++			 * A completion that carries no payload must not reach the
++			 * client as data.  With the marker in the buffer it reads
++			 * as an unknown Sahara command and kills the session, so
++			 * report it as the empty transfer it is and let userspace
++			 * decide what to do about the gap.
++			 */
++			if (blank_rx)
++				result.bytes_xferd = 0;
+ 			mhi_del_ring_element(mhi_cntrl, buf_ring);
+ 			mhi_del_ring_element(mhi_cntrl, tre_ring);
+ 			local_rp = tre_ring->rp;
+@@ -671,6 +1374,11 @@ static int parse_xfer_event(struct mhi_controller *mhi_cntrl,
+ 			}
+ 
+ 			read_lock_bh(&mhi_chan->lock);
++
++			/* Ring state the blank packet left behind. */
++			if (blank_rx)
++				mhi_sbl_dump_ring_state(mhi_cntrl, mhi_chan,
++							"blank-after", 0, 0);
+ 		}
+ 		break;
+ 	} /* CC_EOT */
+@@ -689,6 +1397,80 @@ static int parse_xfer_event(struct mhi_controller *mhi_cntrl,
+ 		break;
+ 	}
+ 	case MHI_EV_CC_BAD_TRE:
++	{
++		dma_addr_t ptr = MHI_TRE_GET_EV_PTR(event);
++		struct mhi_ring_element *bad_tre = NULL;
++		unsigned long pm_lock_flags;
++
++		if (is_valid_ring_ptr(tre_ring, ptr))
++			bad_tre = mhi_to_virtual(tre_ring, ptr);
++
++		if (mhi_is_sbl_boot_chan(mhi_chan) && bad_tre)
++			dev_warn(dev,
++				 "SBL channel %u BAD_TRE ptr 0x%llx tre_rp 0x%llx tre_wp 0x%llx bad_tre_ptr 0x%llx dword0 0x%x dword1 0x%x\n",
++				 mhi_chan->chan, (unsigned long long)ptr,
++				 (unsigned long long)(tre_ring->iommu_base +
++					((u8 *)tre_ring->rp - (u8 *)tre_ring->base)),
++				 (unsigned long long)(tre_ring->iommu_base +
++					((u8 *)tre_ring->wp - (u8 *)tre_ring->base)),
++				 (unsigned long long)le64_to_cpu(bad_tre->ptr),
++				 le32_to_cpu(bad_tre->dword[0]),
++				 le32_to_cpu(bad_tre->dword[1]));
++		else
++			dev_err(dev, "Unknown event 0x%x\n", ev_code);
++
++		/*
++		 * A BAD_TRE that lands on tre_ring->rp can never be resolved by
++		 * the device: nothing will move rp, so the DL ring stays full
++		 * and the SBL goes quiet.  Complete it as a failed transfer so
++		 * the ring advances and the client gets its buffer back.
++		 */
++		if (mhi_is_sbl_boot_chan(mhi_chan) && mhi_sbl_bad_tre_complete &&
++		    bad_tre && bad_tre == tre_ring->rp) {
++			struct mhi_buf_info *buf_info = buf_ring->rp;
++
++			if (buf_info->cb_buf && mhi_chan->xfer_cb) {
++				result.buf_addr = buf_info->cb_buf;
++				result.bytes_xferd = 0;
++				result.dir = mhi_chan->dir;
++				result.transaction_status = -EIO;
++
++				if (likely(!buf_info->pre_mapped))
++					mhi_cntrl->unmap_single(mhi_cntrl, buf_info);
++
++				mhi_del_ring_element(mhi_cntrl, buf_ring);
++				mhi_del_ring_element(mhi_cntrl, tre_ring);
++				dev_warn(dev,
++					 "SBL channel %u completing BAD_TRE as failed transfer ptr 0x%llx\n",
++					 mhi_chan->chan, (unsigned long long)ptr);
++
++				write_unlock_irqrestore(&mhi_chan->lock, flags);
++				mhi_chan->xfer_cb(mhi_chan->mhi_dev, &result);
++				if (mhi_chan->dir == DMA_TO_DEVICE) {
++					atomic_dec(&mhi_cntrl->pending_pkts);
++					mhi_cntrl->runtime_put(mhi_cntrl);
++				}
++				write_lock_irqsave(&mhi_chan->lock, flags);
++			} else {
++				dev_warn(dev,
++					 "SBL channel %u cannot complete BAD_TRE ptr 0x%llx cb_buf=%px cb=%ps\n",
++					 mhi_chan->chan, (unsigned long long)ptr,
++					 buf_info->cb_buf, mhi_chan->xfer_cb);
++			}
++		}
++
++		if (mhi_is_sbl_boot_chan(mhi_chan) && mhi_sbl_bad_tre_ring_db) {
++			read_lock_irqsave(&mhi_cntrl->pm_lock, pm_lock_flags);
++			if (tre_ring->wp != tre_ring->rp &&
++			    MHI_DB_ACCESS_VALID(mhi_cntrl)) {
++				dev_warn(dev, "SBL channel %u re-ring DB after BAD_TRE\n",
++					 mhi_chan->chan);
++				mhi_ring_chan_db(mhi_cntrl, mhi_chan);
++			}
++			read_unlock_irqrestore(&mhi_cntrl->pm_lock, pm_lock_flags);
++		}
++		break;
++	}
+ 	default:
+ 		dev_err(dev, "Unknown event 0x%x\n", ev_code);
+ 		break;
+@@ -986,6 +1768,7 @@ int mhi_process_data_event_ring(struct mhi_controller *mhi_cntrl,
+ 	int count = 0;
+ 	u32 chan;
+ 	struct mhi_chan *mhi_chan;
++	bool sahara_er = mhi_sahara_event_ring_used(mhi_cntrl, mhi_event->er_index);
+ 	dma_addr_t ptr = le64_to_cpu(er_ctxt->rp);
+ 
+ 	if (unlikely(MHI_EVENT_ACCESS_INVALID(mhi_cntrl->pm_state)))
+@@ -1039,11 +1822,41 @@ int mhi_process_data_event_ring(struct mhi_controller *mhi_cntrl,
+ 		dev_rp = mhi_to_virtual(ev_ring, ptr);
+ 		count++;
+ 	}
++
++	/*
++	 * Nothing to process: the device has not posted a completion.  Dump
++	 * the rings every couple of seconds so a stalled device (device rp
++	 * frozen, host ring full) can be told apart from one that is simply
++	 * idle between images.
++	 */
++	if (!count && sahara_er && mhi_sbl_ring_dump &&
++	    time_after(jiffies, mhi_sbl_ring_idle_dump + 2 * HZ)) {
++		struct mhi_chan *sbl_chan =
++			mhi_sbl_chan_for_er(mhi_cntrl, mhi_event->er_index);
++
++		mhi_sbl_ring_idle_dump = jiffies;
++		if (sbl_chan) {
++			mhi_sbl_dump_ring_state(mhi_cntrl, sbl_chan, "idle", 0, 0);
++			mhi_sbl_quarantine_scan(mhi_cntrl, sbl_chan);
++		}
++	}
++
+ 	read_lock_bh(&mhi_cntrl->pm_lock);
+ 
+-	/* Ring EV DB only if there is any pending element to process */
+-	if (likely(MHI_DB_ACCESS_VALID(mhi_cntrl)) && count)
++	/*
++	 * Ring EV DB only if there is any pending element to process - except on
++	 * the SBL event ring, where the device only refreshes its view of the
++	 * host read pointer when it sees the doorbell, even if we consumed
++	 * nothing this round.
++	 */
++	if (likely(MHI_DB_ACCESS_VALID(mhi_cntrl)) &&
++	    (count || (sahara_er && mhi_sbl_event_ring_db_always))) {
++		if (!count)
++			dev_info_ratelimited(&mhi_cntrl->mhi_dev->dev,
++					     "SAHARA data er%u re-ring event DB without new events\n",
++					     mhi_event->er_index);
+ 		mhi_ring_er_db(mhi_event);
++	}
+ 	read_unlock_bh(&mhi_cntrl->pm_lock);
+ 
+ 	return count;
+@@ -1060,6 +1873,34 @@ void mhi_ev_task(unsigned long data)
+ 	spin_unlock_bh(&mhi_event->lock);
+ }
+ 
++/*
++ * Poll every event ring from process context.
++ *
++ * The SDX55M used here does not deliver its MSI, so nothing ever runs the
++ * event tasklets: command completions and DL packets stay in the rings.  A
++ * client driver that knows the interrupt is dead can call this periodically
++ * to run the same processing path the tasklet would have run.
++ */
++void mhi_poll_event_rings(struct mhi_controller *mhi_cntrl)
++{
++	struct mhi_event *mhi_event;
++	int i;
++
++	if (!mhi_cntrl->mhi_event || !mhi_cntrl->mhi_ctxt)
++		return;
++
++	mhi_event = mhi_cntrl->mhi_event;
++	for (i = 0; i < mhi_cntrl->total_ev_rings; i++, mhi_event++) {
++		if (mhi_event->offload_ev || !mhi_event->process_event)
++			continue;
++
++		spin_lock_bh(&mhi_event->lock);
++		mhi_event->process_event(mhi_cntrl, mhi_event, U32_MAX);
++		spin_unlock_bh(&mhi_event->lock);
++	}
++}
++EXPORT_SYMBOL_GPL(mhi_poll_event_rings);
++
+ void mhi_ctrl_ev_task(unsigned long data)
+ {
+ 	struct mhi_event *mhi_event = (struct mhi_event *)data;
+@@ -1209,6 +2050,15 @@ int mhi_gen_tre(struct mhi_controller *mhi_cntrl, struct mhi_chan *mhi_chan,
+ 	buf_info->len = info->len;
+ 
+ 	if (!info->pre_mapped) {
++		/*
++		 * Mark DL buffers so a completion that carries no payload can be
++		 * told apart from one that carries zeros, and so a payload that
++		 * lands in the wrong slot still names the slot it landed in.
++		 */
++		if (mhi_sbl_rx_poison && mhi_chan->dir == DMA_FROM_DEVICE &&
++		    mhi_is_sbl_boot_chan(mhi_chan) && buf_info->v_addr)
++			mhi_sbl_poison_buf(buf_ring, buf_info);
++
+ 		ret = mhi_cntrl->map_single(mhi_cntrl, buf_info);
+ 		if (ret)
+ 			goto out;
+@@ -1360,6 +2210,42 @@ static int mhi_update_channel_state(struct mhi_controller *mhi_cntrl,
+ 		return ret;
+ 	mhi_cntrl->runtime_get(mhi_cntrl);
+ 
++	/*
++	 * The device owns the channel context too and writes its own chcfg back:
++	 * after a START it reports state RUNNING and clears brstmode to 0, which
++	 * is not a legal value (only 2 = disable and 3 = enable exist). The
++	 * per-open mhi_init_chan_ctxt() only rewrites the state bits, so from the
++	 * second session on the START command hands the device chcfg 0x001 and
++	 * the SBL quietly stops issuing DL transfer events - the host then sees
++	 * HELLO_RESP go out, the UL completion come back, and nothing after it.
++	 * Same failure and same fix as the lmi SDX55M bring-up (M164). Restoring
++	 * the driver's own db_cfg value cannot mask anything: db_cfg is where the
++	 * channel config put it in the first place.
++	 */
++	if (mhi_cntrl->mhi_ctxt && to_state == MHI_CH_STATE_TYPE_START) {
++		struct mhi_chan_ctxt *start_ctxt;
++		u32 brst = mhi_chan->db_cfg.brstmode;
++		u32 start_cfg;
++
++		if (brst != MHI_DB_BRST_DISABLE && brst != MHI_DB_BRST_ENABLE)
++			brst = MHI_DB_BRST_DISABLE;
++
++		start_ctxt = &mhi_cntrl->mhi_ctxt->chan_ctxt[mhi_chan->chan];
++		start_cfg = le32_to_cpu(start_ctxt->chcfg);
++		dev_info(dev, "chan %u: START chcfg 0x%x brstmode %u db_cfg %u\n",
++			 mhi_chan->chan, start_cfg,
++			 FIELD_GET(CHAN_CTX_BRSTMODE_MASK, start_cfg),
++			 mhi_chan->db_cfg.brstmode);
++		if (FIELD_GET(CHAN_CTX_BRSTMODE_MASK, start_cfg) != brst) {
++			dev_info(dev, "chan %u: restoring brstmode %u (chcfg 0x%x)\n",
++				 mhi_chan->chan, brst, start_cfg);
++			start_cfg &= ~CHAN_CTX_BRSTMODE_MASK;
++			start_cfg |= FIELD_PREP(CHAN_CTX_BRSTMODE_MASK, brst);
++			start_ctxt->chcfg = cpu_to_le32(start_cfg);
++			smp_wmb();
++		}
++	}
++
+ 	reinit_completion(&mhi_chan->completion);
+ 	ret = mhi_send_cmd(mhi_cntrl, mhi_chan, cmd);
+ 	if (ret) {
+diff --git a/drivers/bus/mhi/host/pci_generic.c b/drivers/bus/mhi/host/pci_generic.c
+index b636e2c23..aea147471 100644
+--- a/drivers/bus/mhi/host/pci_generic.c
++++ b/drivers/bus/mhi/host/pci_generic.c
+@@ -17,12 +17,39 @@
+ #include <linux/timer.h>
+ #include <linux/workqueue.h>
+ 
++#include "internal.h"
++
+ #define MHI_PCI_DEFAULT_BAR_NUM 0
+ 
+ #define MHI_POST_RESET_DELAY_MS 2000
+ 
+ #define HEALTH_CHECK_PERIOD (HZ * 2)
+ 
++/*
++ * The SDX55M used on these handsets never raises its MSI, so the MHI event
++ * tasklets never run on their own. The Sahara client polls the event rings
++ * only while it is actively transferring firmware; once the device is in
++ * mission mode nothing processes the command-completion events and every
++ * channel START/RESET times out. Poll every event ring from a timer so the
++ * mission-mode channels work without depending on the Sahara client.
++ */
++#define EV_POLL_PERIOD msecs_to_jiffies(5)
++
++/*
++ * The SDX55M asserts errors (SYS ERROR / ERRFATAL) once the AMSS is unhappy,
++ * and the PCIe AER core then runs its error-recovery path
++ * (mhi_pci_error_detected -> mhi_power_down -> slot reset) against a device
++ * whose BAR no longer decodes, which has taken the whole host down (sshd
++ * stops, ICMP dies, only a power cycle recovers). Nothing in this bring-up
++ * needs the endpoint's own AER reporting, so clear the reporting-enable bits
++ * in Device Control at probe time and let a dead modem stay a dead modem.
++ * Ported from lmi (sm8250-extmodem 0001, M188/M189).
++ */
++static bool mhi_pci_aer_off = true;
++module_param_named(pci_aer_off, mhi_pci_aer_off, bool, 0644);
++MODULE_PARM_DESC(pci_aer_off,
++		 "Disable PCIe AER reporting for the modem endpoint at probe time");
++
+ /* PCI VID definitions */
+ #define PCI_VENDOR_ID_THALES	0x1269
+ #define PCI_VENDOR_ID_QUECTEL	0x1eac
+@@ -330,6 +357,31 @@ static const struct mhi_channel_config modem_qcom_v1_mhi_channels[] = {
+ 	MHI_CHANNEL_CONFIG_HW_DL(101, "IP_HW0", 128, 5),
+ };
+ 
++/*
++ * SDX55M as used on the sm8250 handsets: the v1 set plus the SBL Sahara pair.
++ * The modem does not boot from its own flash, so the host has to serve the
++ * images over Sahara while the device sits in SBL.  Those channels only exist
++ * while the execution environment is SBL, hence the _SBL variants.
++ */
++static const struct mhi_channel_config modem_qcom_sdx55_mhi_channels[] = {
++	MHI_CHANNEL_CONFIG_UL_SBL(2, "SAHARA", 128, 6),
++	MHI_CHANNEL_CONFIG_DL_SBL(3, "SAHARA", 128, 6),
++	MHI_CHANNEL_CONFIG_UL(4, "DIAG", 16, 1),
++	MHI_CHANNEL_CONFIG_DL(5, "DIAG", 16, 1),
++	MHI_CHANNEL_CONFIG_UL(12, "MBIM", 4, 0),
++	MHI_CHANNEL_CONFIG_DL(13, "MBIM", 4, 0),
++	MHI_CHANNEL_CONFIG_UL(14, "QMI", 4, 0),
++	MHI_CHANNEL_CONFIG_DL(15, "QMI", 4, 0),
++	MHI_CHANNEL_CONFIG_UL(20, "IPCR", 8, 0),
++	MHI_CHANNEL_CONFIG_DL(21, "IPCR", 8, 0),
++	MHI_CHANNEL_CONFIG_UL_FP(34, "FIREHOSE", 32, 0),
++	MHI_CHANNEL_CONFIG_DL_FP(35, "FIREHOSE", 32, 0),
++	MHI_CHANNEL_CONFIG_UL(46, "IP_SW0", 64, 2),
++	MHI_CHANNEL_CONFIG_DL(47, "IP_SW0", 64, 3),
++	MHI_CHANNEL_CONFIG_HW_UL(100, "IP_HW0", 128, 4),
++	MHI_CHANNEL_CONFIG_HW_DL(101, "IP_HW0", 128, 5),
++};
++
+ static struct mhi_event_config modem_qcom_v1_mhi_events[] = {
+ 	/* first ring is control+data ring */
+ 	MHI_EVENT_CONFIG_CTRL(0, 64),
+@@ -371,6 +423,31 @@ static const struct mhi_controller_config modem_qcom_v1_mhiv_config = {
+ 	.event_cfg = modem_qcom_v1_mhi_events,
+ };
+ 
++static struct mhi_event_config modem_qcom_sdx55_mhi_events[] = {
++	/* first ring is control+data ring */
++	MHI_EVENT_CONFIG_CTRL(0, 64),
++	/* DIAG dedicated event ring */
++	MHI_EVENT_CONFIG_DATA(1, 128),
++	/* Software channels dedicated event ring */
++	MHI_EVENT_CONFIG_SW_DATA(2, 64),
++	MHI_EVENT_CONFIG_SW_DATA(3, 64),
++	/* Hardware channels request dedicated hardware event rings */
++	MHI_EVENT_CONFIG_HW_DATA(4, 1024, 100),
++	MHI_EVENT_CONFIG_HW_DATA(5, 2048, 101),
++	/* Sahara dedicated event ring */
++	MHI_EVENT_CONFIG_SW_DATA(6, 256),
++};
++
++static const struct mhi_controller_config modem_qcom_sdx55_config = {
++	.max_channels = 128,
++	.timeout_ms = 8000,
++	.ready_timeout_ms = 60000,
++	.num_channels = ARRAY_SIZE(modem_qcom_sdx55_mhi_channels),
++	.ch_cfg = modem_qcom_sdx55_mhi_channels,
++	.num_events = ARRAY_SIZE(modem_qcom_sdx55_mhi_events),
++	.event_cfg = modem_qcom_sdx55_mhi_events,
++};
++
+ static const struct mhi_pci_dev_info mhi_qcom_sa8775p_info = {
+ 	.name = "qcom-sa8775p",
+ 	.edl_trigger = false,
+@@ -408,7 +485,7 @@ static const struct mhi_pci_dev_info mhi_qcom_sdx55_info = {
+ 	.fw = "qcom/sdx55m/sbl1.mbn",
+ 	.edl = "qcom/sdx55m/edl.mbn",
+ 	.edl_trigger = true,
+-	.config = &modem_qcom_v1_mhiv_config,
++	.config = &modem_qcom_sdx55_config,
+ 	.bar_num = MHI_PCI_DEFAULT_BAR_NUM,
+ 	.dma_data_width = 32,
+ 	.mru_default = 32768,
+@@ -965,8 +1042,14 @@ static const struct pci_device_id mhi_pci_id_table[] = {
+ 		.driver_data = (kernel_ulong_t) &mhi_qcom_sdx35_info },
+ 	{ PCI_DEVICE(PCI_VENDOR_ID_QCOM, 0x0304),
+ 		.driver_data = (kernel_ulong_t) &mhi_qcom_sdx24_info },
++	/*
++	 * 17cb:0306 with the generic Qualcomm sub-ID is what a phone modem
++	 * (SDX55M on sm8250 handsets) reports.  It needs the SBL Sahara
++	 * channels and the sbl1.mbn BHI image, so use the qcom-sdx55m entry
++	 * rather than the Foxconn module one.
++	 */
+ 	{ PCI_DEVICE_SUB(PCI_VENDOR_ID_QCOM, 0x0306, PCI_VENDOR_ID_QCOM, 0x010c),
+-		.driver_data = (kernel_ulong_t) &mhi_foxconn_sdx55_info },
++		.driver_data = (kernel_ulong_t) &mhi_qcom_sdx55_info },
+ 	/* EM919x (sdx55), use the same vid:pid as qcom-sdx55m */
+ 	{ PCI_DEVICE_SUB(PCI_VENDOR_ID_QCOM, 0x0306, 0x18d7, 0x0200),
+ 		.driver_data = (kernel_ulong_t) &mhi_sierra_em919x_info },
+@@ -1096,6 +1179,7 @@ struct mhi_pci_device {
+ 	struct pci_saved_state *pci_state;
+ 	struct work_struct recovery_work;
+ 	struct timer_list health_check_timer;
++	struct timer_list ev_poll_timer;
+ 	unsigned long status;
+ 	bool reset_on_remove;
+ };
+@@ -1265,8 +1349,10 @@ static void mhi_pci_recovery_work(struct work_struct *work)
+ 
+ 	dev_warn(&pdev->dev, "device recovery started\n");
+ 
+-	if (!pdev->is_virtfn)
++	if (!pdev->is_virtfn) {
+ 		timer_delete(&mhi_pdev->health_check_timer);
++		timer_delete(&mhi_pdev->ev_poll_timer);
++	}
+ 
+ 	pm_runtime_forbid(&pdev->dev);
+ 
+@@ -1328,6 +1414,33 @@ static void health_check(struct timer_list *t)
+ 	mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
+ }
+ 
++/*
++ * Poll the MHI event rings from a timer because the SDX55M does not deliver
++ * its MSI. Without this nothing services the mission-mode command-completion
++ * events, so every channel START times out. Keep it independent of the
++ * Sahara client, which stops polling once the firmware transfer is done.
++ */
++static void ev_poll(struct timer_list *t)
++{
++	struct mhi_pci_device *mhi_pdev = timer_container_of(mhi_pdev, t,
++							     ev_poll_timer);
++	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
++
++	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
++	    test_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status))
++		return;
++
++	/*
++	 * Only poll once the device is in AMSS. During SBL the Sahara client
++	 * owns the event rings (its drain work re-arms and resets the boot
++	 * channels); polling them here as well races with that and breaks the
++	 * SBL transfer.
++	 */
++	if (READ_ONCE(mhi_cntrl->ee) == MHI_EE_AMSS)
++		mhi_poll_event_rings(mhi_cntrl);
++	mod_timer(&mhi_pdev->ev_poll_timer, jiffies + EV_POLL_PERIOD);
++}
++
+ static int mhi_pci_generic_edl_trigger(struct mhi_controller *mhi_cntrl)
+ {
+ 	void __iomem *base = mhi_cntrl->regs;
+@@ -1386,8 +1499,10 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 		mhi_cntrl_config = info->config;
+ 
+ 	/* Initialize health check monitor only for Physical functions */
+-	if (!pdev->is_virtfn)
++	if (!pdev->is_virtfn) {
+ 		timer_setup(&mhi_pdev->health_check_timer, health_check, 0);
++		timer_setup(&mhi_pdev->ev_poll_timer, ev_poll, 0);
++	}
+ 
+ 	mhi_cntrl = &mhi_pdev->mhi_cntrl;
+ 
+@@ -1431,6 +1546,24 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 
+ 	pci_set_drvdata(pdev, mhi_pdev);
+ 
++	if (mhi_pci_aer_off) {
++		u16 devctl;
++
++		/*
++		 * pci_enable_pcie_error_reporting() is private to aer.c, so
++		 * clear the reporting-enable bits in Device Control ourselves:
++		 * correctable, non-fatal, fatal and unsupported request.
++		 */
++		if (!pcie_capability_read_word(pdev, PCI_EXP_DEVCTL, &devctl)) {
++			devctl &= ~(PCI_EXP_DEVCTL_CERE | PCI_EXP_DEVCTL_NFERE |
++				    PCI_EXP_DEVCTL_FERE | PCI_EXP_DEVCTL_URRE);
++			pcie_capability_write_word(pdev, PCI_EXP_DEVCTL, devctl);
++			dev_info(&pdev->dev,
++				 "AER reporting disabled for the modem (devctl 0x%04x)\n",
++				 devctl);
++		}
++	}
++
+ 	/* Have stored pci confspace at hand for restore in sudden PCI error.
+ 	 * cache the state locally and discard the PCI core one.
+ 	 */
+@@ -1458,8 +1591,10 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	set_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status);
+ 
+ 	/* start health check */
+-	if (!pdev->is_virtfn)
++	if (!pdev->is_virtfn) {
+ 		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
++		mod_timer(&mhi_pdev->ev_poll_timer, jiffies + EV_POLL_PERIOD);
++	}
+ 
+ 	/* Allow runtime suspend only if both PME from D3Hot and M3 are supported */
+ 	if (pci_pme_capable(pdev, PCI_D3hot) && !(info->no_m3)) {
+@@ -1487,8 +1622,10 @@ static void mhi_pci_remove(struct pci_dev *pdev)
+ 	pm_runtime_forbid(&pdev->dev);
+ 	pci_disable_sriov(pdev);
+ 
+-	if (!pdev->is_virtfn)
++	if (!pdev->is_virtfn) {
+ 		timer_delete_sync(&mhi_pdev->health_check_timer);
++		timer_delete_sync(&mhi_pdev->ev_poll_timer);
++	}
+ 	cancel_work_sync(&mhi_pdev->recovery_work);
+ 
+ 	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
+@@ -1519,8 +1656,10 @@ static void mhi_pci_reset_prepare(struct pci_dev *pdev)
+ 
+ 	dev_info(&pdev->dev, "reset\n");
+ 
+-	if (!pdev->is_virtfn)
++	if (!pdev->is_virtfn) {
+ 		timer_delete(&mhi_pdev->health_check_timer);
++		timer_delete(&mhi_pdev->ev_poll_timer);
++	}
+ 
+ 	/* Clean up MHI state */
+ 	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
+@@ -1631,8 +1770,10 @@ static int  __maybe_unused mhi_pci_runtime_suspend(struct device *dev)
+ 	if (test_and_set_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status))
+ 		return 0;
+ 
+-	if (!pdev->is_virtfn)
++	if (!pdev->is_virtfn) {
+ 		timer_delete(&mhi_pdev->health_check_timer);
++		timer_delete(&mhi_pdev->ev_poll_timer);
++	}
+ 
+ 	cancel_work_sync(&mhi_pdev->recovery_work);
+ 
+diff --git a/drivers/bus/mhi/host/pm.c b/drivers/bus/mhi/host/pm.c
+index ced83fbb1..1578c357a 100644
+--- a/drivers/bus/mhi/host/pm.c
++++ b/drivers/bus/mhi/host/pm.c
+@@ -838,7 +838,15 @@ void mhi_pm_st_worker(struct work_struct *work)
+ 			mhi_uevent_notify(mhi_cntrl, mhi_cntrl->ee);
+ 			break;
+ 		case DEV_ST_TRANSITION_READY:
+-			mhi_ready_state_transition(mhi_cntrl);
++			/*
++			 * Reached when the device was already out of PBL at
++			 * power up (e.g. it sat in SBL from an earlier host
++			 * session).  There is no BHI firmware load in this
++			 * path, so sample the EE here to queue the SBL or
++			 * mission-mode transition.
++			 */
++			if (!mhi_ready_state_transition(mhi_cntrl))
++				mhi_sbl_fw_poll(mhi_cntrl);
+ 			break;
+ 		case DEV_ST_TRANSITION_SYS_ERR:
+ 			mhi_pm_sys_error_transition(mhi_cntrl);
+diff --git a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
+index b58a607b7..360e99299 100644
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -1829,6 +1829,540 @@ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
+ 	return 0;
+ }
+ 
++/*
++ * Drive PERST# from user space: "1" asserts it and holds it, "0" releases it.
++ *
++ * The endpoint is expected to disappear from the bus while PERST# is asserted
++ * (config reads return ~0), which is the only way to tell a real reset pulse
++ * from a gpio that is not wired to anything.  The controller keeps its clocks,
++ * PHY and rails throughout; the full host_deinit()/host_init() pair powers
++ * them down with the link up, which wedges the SoC.
++ */
++static ssize_t qcom_pcie_perst_write(struct file *file,
++				     const char __user *ubuf,
++				     size_t count, loff_t *ppos)
++{
++	struct qcom_pcie *pcie = file->private_data;
++	struct dw_pcie *pci = pcie->pci;
++	char buf[8];
++
++	if (count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	{
++		struct qcom_pcie_port *port;
++		struct qcom_pcie_perst *perst;
++		unsigned int nport = 0, nperst = 0;
++
++		list_for_each_entry(port, &pcie->ports, list) {
++			nport++;
++			list_for_each_entry(perst, &port->perst, list)
++				nperst++;
++		}
++		dev_info(pci->dev,
++			 "PERST# node: %u port(s), %u perst gpio(s), reset %s, value %d\n",
++			 nport, nperst, pcie->reset ? "present" : "null",
++			 pcie->reset ? gpiod_get_value_cansleep(pcie->reset) : -1);
++	}
++
++	if (buf[0] == '1') {
++		qcom_pcie_perst_assert(pcie);
++		dev_info(pci->dev, "PERST# asserted, gpio %d, link %s\n",
++			 pcie->reset ? gpiod_get_value_cansleep(pcie->reset) : -1,
++			 dw_pcie_link_up(pci) ? "up" : "down");
++	} else if (buf[0] == '0') {
++		qcom_pcie_perst_deassert(pcie);
++		dev_info(pci->dev, "PERST# released, gpio %d, link %s\n",
++			 pcie->reset ? gpiod_get_value_cansleep(pcie->reset) : -1,
++			 dw_pcie_link_up(pci) ? "up" : "down");
++	} else {
++		return -EINVAL;
++	}
++
++	return count;
++}
++
++/*
++ * Two-step controller power cycle, the same thing Android does to reset the
++ * modem (msm_pcie_disable -> msm_pcie_enable): PERST# asserted, endpoint rails
++ * and PHY off, then everything back up and the link retrained.
++ *
++ * Split in two so a wedge can be attributed: after "host_down" the endpoint
++ * must stop answering config reads, which proves the rails really dropped.
++ * PCI device bookkeeping stays in user space (remove + rescan); doing it here
++ * on a live root port is what killed the SoC the first time round.
++ */
++static ssize_t qcom_pcie_host_down_write(struct file *file,
++					 const char __user *ubuf,
++					 size_t count, loff_t *ppos)
++{
++	struct qcom_pcie *pcie = file->private_data;
++	struct dw_pcie *pci = pcie->pci;
++
++	u32 val;
++
++	/*
++	 * Force the link down before anything else.  With the link still up the
++	 * endpoint keeps driving a bus that is about to lose power, and the SoC
++	 * dies on the resulting error storm.
++	 */
++	val = readl(pcie->parf + PARF_LTSSM);
++	writel(val & ~LTSSM_EN, pcie->parf + PARF_LTSSM);
++	msleep(50);
++	dev_info(pci->dev, "host_down: LTSSM off, link %s\n",
++		 dw_pcie_link_up(pci) ? "up" : "down");
++
++	dev_info(pci->dev, "host_down: PERST# assert, rails off\n");
++	qcom_pcie_host_deinit(&pci->pp);
++	dev_info(pci->dev, "host_down: done, link %s\n",
++		 dw_pcie_link_up(pci) ? "up" : "down");
++
++	return count;
++}
++
++static ssize_t qcom_pcie_host_up_write(struct file *file,
++				       const char __user *ubuf,
++				       size_t count, loff_t *ppos)
++{
++	struct qcom_pcie *pcie = file->private_data;
++	struct dw_pcie *pci = pcie->pci;
++	int ret;
++
++	dev_info(pci->dev, "host_up: init, rails on, PERST# release\n");
++
++	ret = qcom_pcie_host_init(&pci->pp);
++	if (ret) {
++		dev_err(pci->dev, "host_up: init failed: %d\n", ret);
++		return ret;
++	}
++
++	ret = dw_pcie_setup_rc(&pci->pp);
++	if (ret) {
++		dev_err(pci->dev, "host_up: setup_rc failed: %d\n", ret);
++		return ret;
++	}
++
++	/* PARF_INT_ALL_MASK is non-sticky. */
++	if (pcie->global_irq)
++		writel_relaxed(PARF_INT_ALL_LINK_DOWN | PARF_INT_MSI_DEV_0_7,
++			       pcie->parf + PARF_INT_ALL_MASK);
++
++	qcom_pcie_start_link(pci);
++
++	ret = dw_pcie_wait_for_link(pci);
++	dev_info(pci->dev, "host_up: done, link %s (%d)\n",
++		 dw_pcie_link_up(pci) ? "up" : "down", ret);
++
++	return count;
++}
++
++/*
++ * Step through the power-down sequence one stage at a time, so a wedge can be
++ * attributed: write N runs stages 1..N.  Stages are cumulative and the call
++ * returns after each one, which is the only signal available here -- the ring
++ * buffer dies with the SoC and ramoops does not survive this bootloader.
++ *
++ *   1 LTSSM off   2 PERST# asserted   3 endpoint rails off
++ *   4 PARF_PHY_CTRL power-down   5 PHY off   6 clocks + regulators off
++ *
++ * The order matters: PARF_PHY_CTRL has to be written while the PHY still
++ * owns the PIPE, otherwise the write wedges the SoC.
++ *
++ * "host_up" undoes all of it.
++ */
++static ssize_t qcom_pcie_host_step_write(struct file *file,
++					 const char __user *ubuf,
++					 size_t count, loff_t *ppos)
++{
++	struct qcom_pcie *pcie = file->private_data;
++	struct dw_pcie *pci = pcie->pci;
++	unsigned int step;
++	char buf[8];
++	u32 val;
++
++	if (count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++	if (kstrtouint(buf, 0, &step))
++		return -EINVAL;
++
++	if (step >= 1) {
++		val = readl(pcie->parf + PARF_LTSSM);
++		writel(val & ~LTSSM_EN, pcie->parf + PARF_LTSSM);
++		dev_info(pci->dev, "step1: LTSSM off, link %s\n",
++			 dw_pcie_link_up(pci) ? "up" : "down");
++		msleep(20);
++	}
++
++	if (step >= 2) {
++		qcom_pcie_perst_assert(pcie);
++		dev_info(pci->dev, "step2: PERST# asserted\n");
++	}
++
++	if (step >= 3) {
++		if (!pci->pp.skip_pwrctrl_off)
++			pci_pwrctrl_power_off_devices(pci->dev);
++		dev_info(pci->dev, "step3: rails off\n");
++	}
++
++	if (step >= 4) {
++		val = readl(pcie->parf + PARF_PHY_CTRL);
++		writel(val | PHY_TEST_PWR_DOWN, pcie->parf + PARF_PHY_CTRL);
++		dev_info(pci->dev, "step4: PHY_TEST_PWR_DOWN set\n");
++	}
++
++	if (step >= 5) {
++		qcom_pcie_phy_power_off(pcie);
++		dev_info(pci->dev, "step5: PHY off\n");
++	}
++
++	if (step >= 6) {
++		struct qcom_pcie_resources_2_7_0 *res = &pcie->res.v2_7_0;
++
++		clk_bulk_disable_unprepare(res->num_clks, res->clks);
++		regulator_bulk_disable(ARRAY_SIZE(res->supplies), res->supplies);
++		dev_info(pci->dev, "step6: clocks and regulators off\n");
++	}
++
++	dev_info(pci->dev, "host_step %u done\n", step);
++
++	return count;
++}
++
++/*
++ * One-shot modem power cycle: everything Android's msm_pcie_disable() +
++ * msm_pcie_enable() does, except the clock disable, which wedges this SoC
++ * when issued from a running system.
++ *
++ * User space takes the endpoint off the bus first and rescans afterwards.
++ */
++static ssize_t qcom_pcie_modem_cycle_write(struct file *file,
++					   const char __user *ubuf,
++					   size_t count, loff_t *ppos)
++{
++	struct qcom_pcie *pcie = file->private_data;
++	struct dw_pcie *pci = pcie->pci;
++	u32 mask = 0;
++	u32 val;
++	int ret;
++
++	dev_info(pci->dev, "modem_cycle: starting, link %s\n",
++		 dw_pcie_link_up(pci) ? "up" : "down");
++
++	/*
++	 * Everything below runs with the link down, and the link-down interrupt
++	 * handler walks the config space of the endpoint that just went away.
++	 * That access is what wedged the SoC on every earlier attempt; keep the
++	 * interrupt masked until the link is back.
++	 */
++	if (pcie->global_irq) {
++		mask = readl(pcie->parf + PARF_INT_ALL_MASK);
++		writel(mask & ~PARF_INT_ALL_LINK_DOWN,
++		       pcie->parf + PARF_INT_ALL_MASK);
++		writel(PARF_INT_ALL_LINK_DOWN, pcie->parf + PARF_INT_ALL_CLEAR);
++		dev_info(pci->dev, "modem_cycle: link-down irq masked, mask was 0x%08x\n",
++			 mask);
++	}
++
++	val = readl(pcie->parf + PARF_LTSSM);
++	writel(val & ~LTSSM_EN, pcie->parf + PARF_LTSSM);
++	msleep(20);
++
++	qcom_pcie_perst_assert(pcie);
++
++	/* PIPE power-down while the PHY still owns it, then let go of the PHY. */
++	val = readl(pcie->parf + PARF_PHY_CTRL);
++	writel(val | PHY_TEST_PWR_DOWN, pcie->parf + PARF_PHY_CTRL);
++	msleep(20);
++	qcom_pcie_phy_power_off(pcie);
++
++	dev_info(pci->dev, "modem_cycle: down, holding 2 s\n");
++	msleep(2000);
++
++	dev_info(pci->dev, "modem_cycle: bringing the controller back\n");
++
++	ret = qcom_pcie_host_init(&pci->pp);
++	if (ret) {
++		dev_err(pci->dev, "modem_cycle: host init failed: %d\n", ret);
++		return ret;
++	}
++
++	ret = dw_pcie_setup_rc(&pci->pp);
++	if (ret) {
++		dev_err(pci->dev, "modem_cycle: setup_rc failed: %d\n", ret);
++		return ret;
++	}
++
++	qcom_pcie_start_link(pci);
++
++	ret = dw_pcie_wait_for_link(pci);
++	dev_info(pci->dev, "modem_cycle: link %s (%d), ltssm %d\n",
++		 dw_pcie_link_up(pci) ? "up" : "down", ret,
++		 qcom_pcie_get_ltssm(pci));
++
++	if (pcie->global_irq) {
++		writel(mask, pcie->parf + PARF_INT_ALL_MASK);
++		writel(PARF_INT_ALL_LINK_DOWN, pcie->parf + PARF_INT_ALL_CLEAR);
++	}
++
++	return count;
++}
++
++/*
++ * Reset the link with nothing but the link training state machine: LTSSM off,
++ * hold, LTSSM on, wait.  No clock, PHY or rail is touched, so the controller
++ * stays exactly as probe left it -- every earlier attempt died somewhere in
++ * the power-down path, and this skips that path entirely.
++ *
++ * What it is for: the modem restarts its Sahara handshake only when the link
++ * goes away and comes back.  PERST# (tlmm gpio85) is not wired on this board,
++ * so the LTSSM is the only lever left.
++ *
++ * Write a hold time in milliseconds; the default is 100 ms.
++ *
++ * The link-down interrupt is masked across the whole thing: its handler calls
++ * pci_host_handle_link_down(), which walks the config space of the endpoint we
++ * just unplugged, and an access to a device behind a dead link is what wedges
++ * this SoC.  User space removes the endpoint and rescans afterwards.
++ */
++static ssize_t qcom_pcie_ltssm_cycle_write(struct file *file,
++					   const char __user *ubuf,
++					   size_t count, loff_t *ppos)
++{
++	struct qcom_pcie *pcie = file->private_data;
++	struct dw_pcie *pci = pcie->pci;
++	unsigned int hold = 100;
++	char buf[16];
++	u32 mask = 0;
++	u32 val;
++	int ret;
++
++	if (count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	if (kstrtouint(buf, 0, &hold))
++		return -EINVAL;
++	if (hold < 100)
++		hold = 100;
++
++	dev_info(pci->dev, "ltssm_cycle: before, link %s, ltssm %d\n",
++		 dw_pcie_link_up(pci) ? "up" : "down",
++		 qcom_pcie_get_ltssm(pci));
++
++	if (pcie->global_irq) {
++		mask = readl(pcie->parf + PARF_INT_ALL_MASK);
++		writel(mask & ~PARF_INT_ALL_LINK_DOWN,
++		       pcie->parf + PARF_INT_ALL_MASK);
++		writel(PARF_INT_ALL_LINK_DOWN, pcie->parf + PARF_INT_ALL_CLEAR);
++		dev_info(pci->dev, "ltssm_cycle: link-down irq masked, mask was 0x%08x\n",
++			 mask);
++	}
++
++	val = readl(pcie->parf + PARF_LTSSM);
++	writel(val & ~LTSSM_EN, pcie->parf + PARF_LTSSM);
++	msleep(hold);
++
++	dev_info(pci->dev, "ltssm_cycle: held off %u ms, ltssm %d\n", hold,
++		 qcom_pcie_get_ltssm(pci));
++
++	val = readl(pcie->parf + PARF_LTSSM);
++	writel(val | LTSSM_EN, pcie->parf + PARF_LTSSM);
++
++	ret = dw_pcie_wait_for_link(pci);
++
++	dev_info(pci->dev, "ltssm_cycle: link %s (%d), ltssm %d\n",
++		 dw_pcie_link_up(pci) ? "up" : "down", ret,
++		 qcom_pcie_get_ltssm(pci));
++
++	if (pcie->global_irq) {
++		writel(mask, pcie->parf + PARF_INT_ALL_MASK);
++		writel(PARF_INT_ALL_LINK_DOWN, pcie->parf + PARF_INT_ALL_CLEAR);
++	}
++
++	return count;
++}
++
++static const struct file_operations qcom_pcie_ltssm_cycle_fops = {
++	.open	= simple_open,
++	.write	= qcom_pcie_ltssm_cycle_write,
++};
++
++static const struct file_operations qcom_pcie_modem_cycle_fops = {
++	.open	= simple_open,
++	.write	= qcom_pcie_modem_cycle_write,
++};
++
++/*
++ * modem_cycle, minus ops->init(): the PHY is powered down and back up, but the
++ * controller block is never reset and no clock or regulator is touched.
++ *
++ * ops->init() is the last untested suspect in the power-down path: it asserts
++ * and deasserts GCC_PCIE_2_BCR, which resets the whole PCIe2 block including
++ * the DBI and the ATU.  If the wedge lives there, this sequence avoids it; if
++ * it still wedges, the PHY is the problem instead.
++ */
++static ssize_t qcom_pcie_phy_cycle_write(struct file *file,
++					 const char __user *ubuf,
++					 size_t count, loff_t *ppos)
++{
++	struct qcom_pcie *pcie = file->private_data;
++	struct dw_pcie *pci = pcie->pci;
++	u32 mask = 0;
++	u32 val;
++	int ret;
++
++	dev_info(pci->dev, "phy_cycle: starting, link %s\n",
++		 dw_pcie_link_up(pci) ? "up" : "down");
++
++	if (pcie->global_irq) {
++		mask = readl(pcie->parf + PARF_INT_ALL_MASK);
++		writel(mask & ~PARF_INT_ALL_LINK_DOWN,
++		       pcie->parf + PARF_INT_ALL_MASK);
++		writel(PARF_INT_ALL_LINK_DOWN, pcie->parf + PARF_INT_ALL_CLEAR);
++		dev_info(pci->dev, "phy_cycle: link-down irq masked, mask was 0x%08x\n",
++			 mask);
++	}
++
++	val = readl(pcie->parf + PARF_LTSSM);
++	writel(val & ~LTSSM_EN, pcie->parf + PARF_LTSSM);
++	msleep(20);
++
++	qcom_pcie_perst_assert(pcie);
++
++	val = readl(pcie->parf + PARF_PHY_CTRL);
++	writel(val | PHY_TEST_PWR_DOWN, pcie->parf + PARF_PHY_CTRL);
++	msleep(20);
++	qcom_pcie_phy_power_off(pcie);
++	dev_info(pci->dev, "phy_cycle: PHY off, ltssm %d\n", qcom_pcie_get_ltssm(pci));
++
++	msleep(500);
++
++	val = readl(pcie->parf + PARF_PHY_CTRL);
++	writel(val & ~PHY_TEST_PWR_DOWN, pcie->parf + PARF_PHY_CTRL);
++
++	ret = qcom_pcie_phy_power_on(pcie);
++	if (ret) {
++		dev_err(pci->dev, "phy_cycle: phy on failed: %d\n", ret);
++		return ret;
++	}
++	dev_info(pci->dev, "phy_cycle: PHY on, ltssm %d\n", qcom_pcie_get_ltssm(pci));
++
++	qcom_pcie_perst_deassert(pcie);
++
++	qcom_pcie_start_link(pci);
++
++	ret = dw_pcie_wait_for_link(pci);
++	dev_info(pci->dev, "phy_cycle: link %s (%d), ltssm %d\n",
++		 dw_pcie_link_up(pci) ? "up" : "down", ret,
++		 qcom_pcie_get_ltssm(pci));
++
++	if (pcie->global_irq) {
++		writel(mask, pcie->parf + PARF_INT_ALL_MASK);
++		writel(PARF_INT_ALL_LINK_DOWN, pcie->parf + PARF_INT_ALL_CLEAR);
++	}
++
++	return count;
++}
++
++static const struct file_operations qcom_pcie_phy_cycle_fops = {
++	.open	= simple_open,
++	.write	= qcom_pcie_phy_cycle_write,
++};
++
++/*
++ * Hot reset the endpoint through the root port's secondary bus, and nothing
++ * else.  This is the one operation that restarts the modem's Sahara handshake
++ * without touching the controller: the LTSSM stays enabled throughout, so the
++ * PHY never has to be brought back up (which is what wedges the SoC), and the
++ * endpoint sees a TS1/TS2 hot reset exactly like a link flap.
++ *
++ * sysfs /sys/bus/pci/devices/0002:01:00.0/reset does the same reset but wraps
++ * it in pci_reset_bus_function(), whose config-space save/restore fails with
++ * -EIO as soon as the endpoint has already gone away, and whose link-down path
++ * runs pci_host_handle_link_down().  This node does neither: the link-down
++ * interrupt is masked and no state is saved or restored.
++ *
++ * It only works while the link is up; once the modem has dropped the link the
++ * LTSSM sits in Polling.Active and nothing short of a power cycle revives it.
++ */
++static ssize_t qcom_pcie_bus_reset_write(struct file *file,
++					 const char __user *ubuf,
++					 size_t count, loff_t *ppos)
++{
++	struct qcom_pcie *pcie = file->private_data;
++	struct dw_pcie *pci = pcie->pci;
++	struct dw_pcie_rp *pp = &pci->pp;
++	struct pci_dev *port;
++	u32 mask = 0;
++	int ret = -ENODEV;
++
++	if (!dw_pcie_link_up(pci)) {
++		dev_err(pci->dev, "bus_reset: link is down, refusing (ltssm %d)\n",
++			qcom_pcie_get_ltssm(pci));
++		return -EIO;
++	}
++
++	if (pcie->global_irq) {
++		mask = readl(pcie->parf + PARF_INT_ALL_MASK);
++		writel(mask & ~PARF_INT_ALL_LINK_DOWN,
++		       pcie->parf + PARF_INT_ALL_MASK);
++		writel(PARF_INT_ALL_LINK_DOWN, pcie->parf + PARF_INT_ALL_CLEAR);
++	}
++
++	for_each_pci_bridge(port, pp->bridge->bus) {
++		if (pci_pcie_type(port) != PCI_EXP_TYPE_ROOT_PORT)
++			continue;
++
++		dev_info(pci->dev, "bus_reset: secondary bus reset behind %s\n",
++			 pci_name(port));
++		pci_bridge_secondary_bus_reset(port);
++		ret = dw_pcie_wait_for_link(pci);
++		dev_info(pci->dev, "bus_reset: link %s (%d), ltssm %d\n",
++			 dw_pcie_link_up(pci) ? "up" : "down", ret,
++			 qcom_pcie_get_ltssm(pci));
++	}
++
++	if (pcie->global_irq) {
++		writel(mask, pcie->parf + PARF_INT_ALL_MASK);
++		writel(PARF_INT_ALL_LINK_DOWN, pcie->parf + PARF_INT_ALL_CLEAR);
++	}
++
++	return ret ? ret : count;
++}
++
++static const struct file_operations qcom_pcie_bus_reset_fops = {
++	.open	= simple_open,
++	.write	= qcom_pcie_bus_reset_write,
++};
++
++static const struct file_operations qcom_pcie_host_step_fops = {
++	.open	= simple_open,
++	.write	= qcom_pcie_host_step_write,
++};
++
++static const struct file_operations qcom_pcie_host_down_fops = {
++	.open	= simple_open,
++	.write	= qcom_pcie_host_down_write,
++};
++
++static const struct file_operations qcom_pcie_host_up_fops = {
++	.open	= simple_open,
++	.write	= qcom_pcie_host_up_write,
++};
++
++static const struct file_operations qcom_pcie_perst_fops = {
++	.open	= simple_open,
++	.write	= qcom_pcie_perst_write,
++};
++
+ static int qcom_pcie_link_transition_count(struct seq_file *s, void *data)
+ {
+ 	struct qcom_pcie *pcie = (struct qcom_pcie *)dev_get_drvdata(s->private);
+@@ -1851,6 +2385,11 @@ static int qcom_pcie_link_transition_count(struct seq_file *s, void *data)
+ 	return 0;
+ }
+ 
++static bool link_down_recover = true;
++module_param(link_down_recover, bool, 0644);
++MODULE_PARM_DESC(link_down_recover,
++	"Run pci_host_handle_link_down() on link-down (default: 1)");
++
+ static void qcom_pcie_init_debugfs(struct qcom_pcie *pcie)
+ {
+ 	struct dw_pcie *pci = pcie->pci;
+@@ -1864,6 +2403,24 @@ static void qcom_pcie_init_debugfs(struct qcom_pcie *pcie)
+ 	pcie->debugfs = debugfs_create_dir(name, NULL);
+ 	debugfs_create_devm_seqfile(dev, "link_transition_count", pcie->debugfs,
+ 				    qcom_pcie_link_transition_count);
++	debugfs_create_file("perst", 0200, pcie->debugfs, pcie,
++			    &qcom_pcie_perst_fops);
++	debugfs_create_file("host_down", 0200, pcie->debugfs, pcie,
++			    &qcom_pcie_host_down_fops);
++	debugfs_create_file("host_up", 0200, pcie->debugfs, pcie,
++			    &qcom_pcie_host_up_fops);
++	debugfs_create_file("host_step", 0200, pcie->debugfs, pcie,
++			    &qcom_pcie_host_step_fops);
++	debugfs_create_file("modem_cycle", 0200, pcie->debugfs, pcie,
++			    &qcom_pcie_modem_cycle_fops);
++	debugfs_create_file("ltssm_cycle", 0200, pcie->debugfs, pcie,
++			    &qcom_pcie_ltssm_cycle_fops);
++	debugfs_create_file("phy_cycle", 0200, pcie->debugfs, pcie,
++			    &qcom_pcie_phy_cycle_fops);
++	debugfs_create_file("bus_reset", 0200, pcie->debugfs, pcie,
++			    &qcom_pcie_bus_reset_fops);
++	debugfs_create_bool("link_down_recover", 0644, pcie->debugfs,
++			    &link_down_recover);
+ }
+ 
+ static irqreturn_t qcom_pcie_global_irq_thread(int irq, void *data)
+@@ -1877,10 +2434,14 @@ static irqreturn_t qcom_pcie_global_irq_thread(int irq, void *data)
+ 	writel_relaxed(status, pcie->parf + PARF_INT_ALL_CLEAR);
+ 
+ 	if (test_and_clear_bit(INT_ALL_LINK_DOWN, &status)) {
+-		dev_dbg(dev, "Received Link down event\n");
+-		for_each_pci_bridge(port, pp->bridge->bus) {
+-			if (pci_pcie_type(port) == PCI_EXP_TYPE_ROOT_PORT)
+-				pci_host_handle_link_down(port);
++		if (!link_down_recover) {
++			dev_info(dev, "Link down (recovery disabled)\n");
++		} else {
++			dev_dbg(dev, "Received Link down event\n");
++			for_each_pci_bridge(port, pp->bridge->bus) {
++				if (pci_pcie_type(port) == PCI_EXP_TYPE_ROOT_PORT)
++					pci_host_handle_link_down(port);
++			}
+ 		}
+ 	}
+ 
+diff --git a/net/qrtr/mhi.c b/net/qrtr/mhi.c
+index e9a4bb92c..7e358ae2c 100644
+--- a/net/qrtr/mhi.c
++++ b/net/qrtr/mhi.c
+@@ -32,6 +32,12 @@ static void qcom_mhi_qrtr_dl_callback(struct mhi_device *mhi_dev,
+ 		return;
+ 	}
+ 
++	if (mhi_res->bytes_xferd >= 16) {
++		const u32 *h = (const u32 *)mhi_res->buf_addr;
++		printk_ratelimited(KERN_INFO "QRTR-RX len=%zu %08x %08x %08x %08x %08x %08x %08x %08x\n",
++		       mhi_res->bytes_xferd, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
++	}
++
+ 	rc = qrtr_endpoint_post(&qdev->ep, mhi_res->buf_addr,
+ 				mhi_res->bytes_xferd);
+ 	if (rc == -EINVAL)
+@@ -68,6 +74,12 @@ static int qcom_mhi_qrtr_send(struct qrtr_endpoint *ep, struct sk_buff *skb)
+ 	if (rc)
+ 		goto free_skb;
+ 
++	if (skb->len >= 16) {
++		const u32 *h = (const u32 *)skb->data;
++		printk_ratelimited(KERN_INFO "QRTR-TX len=%u %08x %08x %08x %08x %08x %08x %08x %08x\n",
++		       skb->len, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
++	}
++
+ 	rc = mhi_queue_skb(qdev->mhi_dev, DMA_TO_DEVICE, skb, skb->len,
+ 			   MHI_EOT);
+ 	if (rc)

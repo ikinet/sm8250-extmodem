@@ -1,0 +1,26 @@
+[Unit]
+Description=GNSS via QMI LOC over MHI QMI1 (external SDX55M)
+Documentation=file:/usr/share/doc/sm8250-extmodem/GNSS.md
+After=lmi-modem-boot.service
+Wants=lmi-modem-boot.service
+
+[Service]
+Type=simple
+# Site-specific values (coarse position, extra XTRA files) live here:
+#   GNSS_LAT=31.29527
+#   GNSS_LON=120.57314
+#   GNSS_XTRA_FILES=xtra2.bin,xtra3Mgrbeji.bin
+EnvironmentFile=-/etc/lmi-gnss.conf
+Environment=GNSS_NMEA_OUT=/run/lmi-gnss/nmea.log
+Environment=GNSS_NMEA_SOCKET=/run/lmi-gnss/nmea.sock
+Environment=GNSS_STATUS_SOCKET=/run/lmi-gnss/status.sock
+RuntimeDirectory=lmi-gnss
+# The QMI1 debugfs node only appears once mhi_raw is bound to the LOC channel;
+# on a cold boot that is a couple of minutes after the unit starts.
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 90); do [ -e /sys/kernel/debug/mhi_raw/QMI1_stream ] && exit 0; sleep 2; done; exit 1'
+ExecStart=/usr/bin/python3 /usr/local/lib/lmi-modem/lmi-gnss.py
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

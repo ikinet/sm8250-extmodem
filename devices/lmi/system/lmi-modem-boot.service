@@ -1,0 +1,29 @@
+[Unit]
+Description=Feed the SDX55M its images at boot (Sahara over MHI)
+Documentation=https://github.com/lmi-bringup/sm8250-extmodem
+# 故意不挂任何 After=/Before=：脚本自己等 /dev/mhi_sahara0、自己设 ASPM，
+# lmi-atd/lmi-modemd 也都有重试。挂 lmi-pcie-aspm-off（它 After=multi-user.target）
+# 或 lmi-modemd（WantedBy=multi-user.target）都会和 timer 组成 ordering cycle，
+# 开机时 timer 直接 "Transaction order is cyclic" 失败（2026-11-28 实测）。
+# 脚本会在“推完镜像射频仍然起不来”时退出 1，而一轮最长约 3 分钟；有次数上限
+# 才不会让一台真的坏掉的模组无限重试（每次都要复位 + 推 94 MB）。
+# 这两个键是 unit 级设置，必须写在 [Unit] 里（写在 [Service] 里 systemd 只认
+# StartLimitBurst，Interval 仍是默认 10 s，2026-11-29 实测）。
+StartLimitIntervalSec=1800
+StartLimitBurst=5
+
+[Service]
+Type=exec
+ExecStart=/usr/local/sbin/lmi-modem-boot.sh
+# efs-respond 是本脚本 nohup 起来的，默认 KillMode=control-group 会在脚本退出时
+# 把它一起 SIGTERM 掉：responder 一死，mhi_raw 就释放 EFS 通道，模组读不到
+# EFS，+CREG 掉到 0,3，约 35 s 后还会 assert remotefs_sahara.c:850。
+# 只杀主进程，让 responder 留着。
+KillMode=process
+Restart=on-failure
+RestartSec=20
+# 脚本内部 400 s 超时 + 一次复位重试，别让 systemd 提前杀掉。
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target

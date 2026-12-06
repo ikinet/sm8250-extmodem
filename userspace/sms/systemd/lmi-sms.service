@@ -1,0 +1,16 @@
+[Unit]
+Description=lmi SMS daemon (SDX55M AT port via lmi-atd)
+After=multi-user.target lmi-atd.service
+Wants=lmi-atd.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/lmi-sms daemon
+# 逃生通道：lmi-atd 坏了就改成 Environment=LMI_SMS_DIRECT=1，自己开 AT 口。
+# 两者不能同时开——内核让所有 open 者共享同一个 rx 队列，响应会被抢碎。
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

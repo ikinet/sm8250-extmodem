@@ -1,0 +1,19 @@
+# 内核基线：每个设备钉一个提交
+#
+# 补丁序列是相对这些提交的完整增量（不是相对某次私有改动），所以任何人
+# clone 上游后 checkout 到对应提交，按 README 的顺序 git apply 就能复现
+# 这台设备现在跑的树。
+#
+# 格式：<device> <commit> <上游 url> <说明>
+
+lmi    c03c1a14507d   https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git   Linux 7.3.0 正式版（v7.3 标签）
+enuma  545d0bd62      https://gitlab.nura.eco/soc/qualcomm-sm8250/linux.git               7.3.0-dev 的浅克隆基点（1 个提交，无更早历史）
+
+# 为什么两个 base 不一样
+#
+# lmi 的树是完整主线历史 + lmi 提交，基线取上游标签（v7.3 = c03c1a14507d），任何人 clone 上游都能精确复现。
+# enuma 的树是从别人 fork 浅克隆出来的，只有 3 个提交，拿不到更早的父提交，
+# 所以它的 base 就是那个 graft 点，只能靠 `git log` 里记的版本号对齐。
+#
+# 两边现在都是 7.3.0 一线的代码，但基点性质不同：lmi 钉的是上游标签，enuma 只能钉 graft 点。
+# 2026-12-06 lmi 已经换到 v7.3 并刷机验证（kexec 试跑 → dd → 冷启动全过），enuma 还没换。

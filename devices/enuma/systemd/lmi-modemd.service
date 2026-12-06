@@ -1,0 +1,18 @@
+[Unit]
+Description=enuma SDX55M mobile data supervisor (lmi-modemd, native backend)
+After=network-pre.target systemd-resolved.service systemd-udev-settle.service
+After=mhiraw.service efsrespond.service
+Wants=systemd-resolved.service efsrespond.service
+# 和以前 wds-up.service 一样：不要在 udev 枚举完之前抢跑（脚本自己等注册）。
+DefaultDependencies=no
+
+[Service]
+Type=simple
+# WDS 呼叫属于这个进程的 QMI 客户端，进程必须在。
+ExecStart=/usr/local/sbin/lmi-modemd
+Restart=always
+RestartSec=10
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

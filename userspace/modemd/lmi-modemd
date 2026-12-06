@@ -1,0 +1,1580 @@
+#!/usr/bin/env python3
+"""lmi-modemd - mobile-data supervisor for the external SDX55M modem on lmi.
+
+The UI (Plasma quick-settings tile, lmi-data CLI) only ever says on/off; this
+daemon owns everything else:
+
+  * QMAPv5 endpoint: WDS 0x2B (DFC client) + WDA 0x0020 (agg 9/9, ep 3/4)
+  * rmnet_ctl_probe CONFIG so the modem forwards uplink at all (DFC grant)
+  * one m300-hold.py child that owns the WDS call and configures the host
+    address from 0x002D TLV 0x1E (TLV 0x20 is the gateway - see M394/M400)
+  * default route + DNS while the call is up
+  * rebuild the call when the modem drops it.  The PDP survives a client
+    exit, so no PCIe reset and no endpoint re-config is needed (M399/M406).
+  * a downlink watchdog: a PDP can stay "up" while the data path is gone, so
+    every 30 s the daemon asks the PDP's resolver for a round trip and, when
+    it stays silent, escalates rebuild -> RF cycle -> firmware reload.
+  * a registration gate: AT+CEREG? is polled before every call attempt, so a
+    CFUN=0/1 cycle or a fresh firmware boot waits quietly instead of looping
+    "starting -> retrying" against a modem that cannot open a PDP yet.
+  * a modem liveness check: if the netdev stays gone for two minutes the
+    firmware is pushed again (with backoff), because a crashed modem never
+    comes back on its own - the boot timer only fires at boot.
+  * a Unix socket + /run/lmi-modem/status.json for state and control
+
+The host side (address, route, DNS) is handed to NetworkManager through an
+"lmi-modem" connection profile when it is available, so the desktop network
+settings (Plasma, GNOME) can see and configure the link; without NM the
+daemon falls back to plain ip/route/resolvectl.
+
+Config: /etc/lmi-modem.conf (written by lmi-modemd, edited by the settings app)
+    apn=3gnet          APN
+    profile=1          profile id passed to WDS 0x0020
+    mux=3              QMAP mux id
+    metric=50          route metric (lower than wifi 600 = preferred)
+    mtu=1400           PDP MTU (0x002D TLV 0x29)
+    dns=223.5.5.5 119.29.29.29
+    nm=1               hand the host side to NetworkManager
+    nm_profile=lmi-modem
+    bands=auto         LTE bands to allow: "auto" or a list like "1,3,41"
+    nrbands=auto       NR5G bands to allow, same syntax (SA and NSA get the
+                       same set).  Both go through NAS Set System Selection
+                       Preference - there is no AT command for bands.
+"""
+
+import errno
+import grp
+import json
+import os
+import re
+import signal
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+LIB = "/usr/local/lib/lmi-modem"
+RUN = "/run/lmi-modem"
+STATE_DIR = "/var/lib/lmi-modem"
+DEVICE_CONF = os.environ.get("SM_DEVICE_CONF", "/etc/sm-modem.device")
+
+# qrtr.py / backends.py 装在 LIB 里，和 qmi_raw.py 这些脚本放在一起。
+if LIB not in sys.path:
+    sys.path.insert(0, LIB)
+
+import backends as data_backends                      # noqa: E402
+from qrtr import Qmi, SVC_NAS, decode_result, port_of  # noqa: E402
+from qrtr import NODE as QRTR_NODE                    # noqa: E402
+
+
+def _device_conf(path=DEVICE_CONF):
+    """设备拓扑：install.sh 把 devices/<name>/device.conf 装成 /etc/sm-modem.device。"""
+    out = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return out
+
+
+_DEV = _device_conf()
+# 网卡名是 mhi_net 的实例名，换设备或换内核后可能变（MHI_CTRL + "_IP_HW0"）。
+IFACE = os.environ.get("SM_MODEM_IFACE") or _DEV.get("NETDEV") or "mhi_hwip0"
+CALL_LOG = os.path.join(RUN, "call.log")
+HOLDER_OUT = os.path.join(RUN, "holder.out")
+SOCK_PATH = os.path.join(RUN, "control.sock")
+STATUS_PATH = os.path.join(RUN, "status.json")
+ENABLED_PATH = os.path.join(STATE_DIR, "enabled")
+# The modem's own LTE band mask as it was before we ever restricted it.  Taken
+# on the first restriction and replayed for bands=auto, so "auto" restores what
+# the firmware shipped with instead of a mask hardcoded here.
+BANDS_ALL_PATH = os.path.join(STATE_DIR, "bands.default")
+NR_ALL_PATH = os.path.join(STATE_DIR, "nrbands.default")
+# 数据面后端：m300（子进程持有 WDS 呼叫，lmi 一直用的那条路）或 native（进程内
+# QMI 直接建链，enuma 一直用的那条）。从 device.conf 读，默认 m300 —— 换后端是
+# 设备级决定，不该跟着软件版本漂。
+DATA_BACKEND = (os.environ.get("SM_DATA_BACKEND") or _DEV.get("DATA_BACKEND")
+                or "m300").strip().lower()
+# QMAP 端点号对：WDA 0x2B/0x20 和 WDS 0x00A2 都要用（enuma 的 device.conf 里是 3,4）。
+EP = _DEV.get("EP") or "3,4"
+# QRTR 端口覆盖：正常靠 qrtr-lookup 动态查，只在没装 qrtr-lookup 或者调试时用。
+WDS_PORT = _DEV.get("WDS_PORT") or os.environ.get("SM_WDS_PORT") or None
+WDA_PORT = _DEV.get("WDA_PORT") or os.environ.get("SM_WDA_PORT") or None
+NAS_PORT = _DEV.get("NAS_PORT") or None
+CONF_PATH = "/etc/lmi-modem.conf"
+
+# Downlink watchdog.  The PDP can outlive the data path: after a burst of cell
+# reselections the modem keeps its address and CEREG still reads 1, but nothing
+# is delivered any more (2026-11-28: TX climbed to 1.1 MB while RX sat at
+# 172 328 bytes for twelve minutes; OutEchos +2, InEchoReps +0).  Every WDS and
+# NAS state the daemon can read still looked fine, so the only reliable signal
+# is the interface counters plus an actual round trip.
+HEALTH_INTERVAL = 30      # seconds between samples
+HEALTH_GRACE = 90         # let a fresh call settle before judging it
+HEALTH_MAX_FAILS = 3      # 3 samples with no downlink and no resolver answer
+HEALTH_FORGIVE = 900      # healthy this long -> forget the escalation level
+
+# A PDP cannot be opened before the modem is attached.  While AT+CFUN=0 is in
+# force (the watchdog's RF cycle, or an operator poking the modem by hand) and
+# for the tens of seconds after a firmware boot, every WDS request is refused,
+# so spawning the holder only burns its 75 s deadline and leaves a
+# "starting -> reconnecting (retrying)" loop in the log.  Ask AT+CEREG? first.
+REG_INTERVAL = 5          # seconds between polls while waiting
+REG_LOG_INTERVAL = 60     # repeat the "still waiting" line this often
+# A modem that dropped off the network can sit unregistered forever: the RF is
+# up, AT answers, but nothing attaches.  Measured 2026-12-05: CFUN=0/1 brought
+# it straight back, so escalate on a timer instead of waiting indefinitely.
+REG_ESCALATE = 120        # seconds without attach before touching the RF
+REG_MAX_CYCLES = 2        # RF cycles before falling back to a firmware reload
+
+# The modem can die on its own and never come back.  2026-11-29 03:58: an
+# ims:0xb9 ERRFATAL skipped AER recovery, the PCI function re-enumerated as a
+# bare MHI instance (mhi1: no channels, no netdev) and it stayed that way for
+# an hour, because lmi-modem-boot.timer is OnBootSec=1s and never fires again.
+# Watch the netdev itself: gone for GONE_GRACE seconds with no boot script
+# running -> push the firmware again, then back off so a modem that cannot be
+# revived is not hammered.
+GONE_GRACE = 120          # seconds without the netdev before a reload
+GONE_BACKOFF = (180, 300, 600)   # wait after attempt 1, 2, 3, ... (capped)
+
+CONF = {"apn": "3gnet", "profile": "1", "mux": "3", "metric": "700",
+        # Mobile data is the fallback, not the preferred path: NetworkManager
+        # gives Wi-Fi 600 and wired 100, so 700 (its own default for a modem
+        # device) lets Wi-Fi win whenever it is up and hands the route back
+        # the moment it drops.  50 was the old value and did the opposite.
+        # The PDP MTU is 1400 (0x002D TLV 0x29); mhi_net defaults to 16384,
+        # which the carrier silently drops.
+        "mtu": "1400",
+        # The carrier resolvers do not answer EDNS0 probes, so resolved
+        # stalls ~5 s on every cold name before degrading to plain UDP.
+        "dns": "223.5.5.5 119.29.29.29",
+        # NetworkManager owns the host side when it is running: that is what
+        # makes the link visible in Plasma/GNOME network settings.
+        "nm": "1",
+        "nm_profile": "lmi-modem",
+        # LTE band lock.  "auto" keeps the modem's own band set; a list of
+        # band numbers (e.g. "1,3,41") narrows it.  There is no AT command for
+        # this on the SDX55M firmware (AT+QNWPREFCFG/AT+QCFG are absent and
+        # $QCBANDPREF only covers CDMA/GSM/WCDMA), and neither ModemManager nor
+        # qmicli can set bands, so it goes through bare QMI NAS 0x0033 TLV 0x15.
+        "bands": "auto",
+        # Same idea for NR5G, except that the modem keeps two masks (SA and
+        # NSA) and the UI hands both the same band list.
+        "nrbands": "auto"}
+
+_call_re = re.compile(r"^IP (\d+\.\d+\.\d+\.\d+) gw (\S+) mask (\S+) dns (\[.*\])$")
+_up_re = re.compile(r"^CALL_UP (\d+\.\d+\.\d+\.\d+)/(\d+)")
+
+
+def log(msg):
+    print("%s %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
+
+
+def sh(cmd, timeout=30):
+    """Run a command, return (rc, stdout+stderr).  Never raises."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout or "") + (r.stderr or "")
+    except Exception as e:  # noqa: BLE001 - the supervisor must survive anything
+        return 127, str(e)
+
+
+def save_conf():
+    try:
+        with open(CONF_PATH, "w") as f:
+            f.write("# lmi-modem: written by lmi-modemd (edit with lmi-modem-settings)\n")
+            for k in ("apn", "profile", "mux", "metric", "mtu", "dns", "nm",
+                      "nm_profile", "bands", "nrbands"):
+                if k in CONF:
+                    f.write("%s=%s\n" % (k, CONF[k]))
+    except OSError as e:
+        log("save_conf failed: %s" % e)
+
+
+NM_NAME = "org.freedesktop.NetworkManager"
+NM_DEV = NM_NAME + ".Device"
+NM_ACTIVATED = 100
+
+
+def nm_device_path():
+    try:
+        import dbus
+        bus = dbus.SystemBus()
+        nm = bus.get_object(NM_NAME, "/org/freedesktop/NetworkManager")
+        for p in nm.GetDevices(dbus_interface=NM_NAME):
+            d = bus.get_object(NM_NAME, p)
+            name = d.Get(NM_DEV, "Interface",
+                         dbus_interface="org.freedesktop.DBus.Properties")
+            if str(name) == IFACE:
+                return str(p)
+    except Exception:  # noqa: BLE001 - NM may be absent or restarting
+        return None
+    return None
+
+
+def nm_device_state(path):
+    try:
+        import dbus
+        bus = dbus.SystemBus()
+        d = bus.get_object(NM_NAME, path)
+        return int(d.Get(NM_DEV, "State",
+                         dbus_interface="org.freedesktop.DBus.Properties"))
+    except Exception:  # noqa: BLE001
+        return -1
+
+
+def load_conf():
+    """读 /etc/lmi-modem.conf。键名统一小写：enuma 那份 install.sh 写的是大写
+    （APN=CMNET），lmi 这份写小写，同一套 daemon 要都能读。mtu/dns 的 0 或空串
+    按「没设」处理——enuma 的模板里就是 MTU=0，照字面去 `ip link set mtu 0` 会失败。
+    """
+    try:
+        with open(CONF_PATH) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip().lower()
+                v = v.strip().strip('"').strip("'")
+                if k in ("mtu", "metric") and v in ("", "0"):
+                    continue
+                if not v:
+                    continue
+                CONF[k] = v
+    except OSError:
+        pass
+
+
+class Daemon:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.wake = threading.Event()
+        self.running = True
+        self.enabled = os.path.exists(ENABLED_PATH)
+        self.state = "off"
+        self.ip = None
+        self.gw = None
+        self.prefix = None
+        self.dns = []
+        self.since = None
+        self.error = ""
+        self.calls = 0
+        self.fails = 0
+        self.holder = None
+        self.format_done = False
+        self.fmt_tag = None
+        self.bands_done = False
+        self.bands_next = 0.0
+        self.band_fails = 0
+        self.band = 0
+        self.band_rat = ""
+        self.last_band = 0.0
+        # Signal for the panel.  RSRP/SNR/RSRQ from NAS 0x004F, refreshed at
+        # the same 20 s cadence as the band so the two always describe the
+        # same instant.  0 means "no sample yet"; the UI then falls through to
+        # its other sources instead of drawing a zero.
+        self.rsrp = 0
+        self.snr = 0.0
+        self.rsrq = 0
+        self.sig_rat = ""
+        self.last_signal = 0.0
+        self.last_efs = 0.0
+        self.nm_managed = False
+        self.metric_applied = None
+        self.nm_path = None
+        self.nm_down_since = 0.0
+        self.last_nm = 0.0
+        self.nm_profile = CONF.get("nm_profile", "lmi-modem")
+        # downlink watchdog
+        self.health_ts = 0.0
+        self.health_rx = None
+        self.health_fails = 0
+        self.health_recovers = 0
+        self.health_last_recover = 0.0
+        # registration gate
+        self.reg_ts = 0.0
+        self.reg_since = 0.0
+        self.reg_log_ts = 0.0
+        self.reg_cycles = 0
+        self.reg_escalate_ts = 0.0
+        # modem liveness
+        self.gone_since = 0.0
+        self.gone_next = 0.0
+        self.gone_tries = 0
+        # 数据面后端：m300 用 holder 子进程，native 在进程内建链。
+        self.backend = data_backends.make(
+            DATA_BACKEND, host=self,
+            apn=CONF.get("apn", "3gnet"), profile=CONF.get("profile", "1"),
+            mux=CONF.get("mux", "3"), ep=EP, log=log,
+            dns_override=CONF.get("dns", "").split(),
+            wds_port=WDS_PORT, wda_port=WDA_PORT)
+        log("data backend: %s" % self.backend.name)
+        self.wedge_logged = 0.0
+
+    # ---------- status ----------
+
+    def status(self):
+        with self.lock:
+            return {
+                "state": self.state,
+                "enabled": self.enabled,
+                "ip": self.ip or "",
+                "gw": self.gw or "",
+                "prefix": self.prefix or 0,
+                "dns": self.dns,
+                "since": self.since or 0,
+                "uptime": int(time.time() - self.since) if self.since else 0,
+                "calls": self.calls,
+                "error": self.error,
+                "bands": CONF.get("bands", "auto"),
+                "nrbands": CONF.get("nrbands", "auto"),
+                "band": self.band,
+                "bandRat": self.band_rat,
+                "rsrp": self.rsrp,
+                "snr": self.snr,
+                "rsrq": self.rsrq,
+                "signalRat": self.sig_rat,
+                "signal": self.signal_pct(),
+                "backend": self.backend.name,
+            }
+
+    def write_status(self):
+        try:
+            os.makedirs(RUN, exist_ok=True)
+            tmp = STATUS_PATH + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(self.status(), f)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, STATUS_PATH)
+        except OSError as e:
+            log("status write failed: %s" % e)
+
+    def set_state(self, state, error=""):
+        with self.lock:
+            if state != self.state:
+                log("state %s -> %s%s" % (self.state, state,
+                                          (" (%s)" % error) if error else ""))
+            self.state = state
+            self.error = error
+        self.write_status()
+
+    # ---------- modem plumbing ----------
+
+    def wait_iface(self, timeout=30):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if os.path.exists("/sys/class/net/%s" % IFACE):
+                return True
+            time.sleep(1)
+        return False
+
+    def iface_tag(self):
+        """Identity of the netdev instance the format was applied to.
+
+        mhi_net calls eth_hw_addr_random() in mhi_net_setup(), so every MHI
+        probe produces a new MAC.  The endpoint format lives on the modem and
+        reverts to raw-ip / aggregation-disabled on every firmware boot
+        (M411), which is exactly when this tag changes."""
+        try:
+            with open("/sys/class/net/%s/address" % IFACE) as f:
+                return f.read().strip()
+        except OSError:
+            return None
+
+    def apply_format_m300(self):
+        """QMAPv5 endpoint + DFC client + DFC CONFIG.  Only call with no
+        active call: switching format under a live call made the modem
+        ERRFATAL (M383)."""
+        self.stop_holder()
+        time.sleep(2)
+        log("endpoint: WDS 0x2B (DFC client)")
+        rc, out = sh(["python3", os.path.join(LIB, "qmi_raw.py"), "call", "54",
+                      "0x2b", "--tlv", "0x10:00",
+                      "--tlv", "0x11:0300000004000000", "--tlv", "0x12:01"],
+                     timeout=40)
+        log("  0x2b rc=%d %s" % (rc, out.strip().splitlines()[-1] if out.strip() else ""))
+        log("endpoint: WDA 0x0020 agg 9/9 ep 3/4")
+        rc, out = sh(["python3", os.path.join(LIB, "wda-fmt2.py"), "9", "9", "3", "4"],
+                     timeout=40)
+        for line in out.strip().splitlines()[-2:]:
+            log("  %s" % line.strip())
+        ko = os.path.join(LIB, "rmnet_ctl_probe.ko")
+        args = ["send_config=1", "cfg_ep_type=3", "cfg_iface_id=4",
+                "cfg_delay_ms=300", "cfg_repeat=0"]
+        for attempt in (1, 2):
+            sh(["rmmod", "rmnet_ctl_probe"], timeout=15)
+            time.sleep(1)
+            rc, out = sh(["insmod", ko] + args, timeout=20)
+            log("  rmnet_ctl CONFIG rc=%d %s" % (rc, out.strip()))
+            if rc == 0:
+                break
+            if attempt == 2:
+                log("  WARNING: rmnet_ctl CONFIG failed; uplink may stay dead")
+            time.sleep(1)
+        time.sleep(2)
+        self.fmt_tag = self.iface_tag()
+        return True
+
+    def ensure_efs(self):
+        """The modem asserts (remotefs_sahara.c:850) if an EFS hello goes
+        unanswered, and it can ask for EFS long after boot.  Keep the responder
+        alive; without the mhi_raw EFS channel only a host-side reset helps."""
+        now = time.time()
+        if now - self.last_efs < 30:
+            return
+        self.last_efs = now
+        rc, _ = sh(["pgrep", "-f", "efs-respond[.]py"], timeout=10)
+        if rc == 0:
+            return
+        if not os.path.exists("/sys/kernel/debug/mhi_raw/EFS"):
+            log("efs: responder missing and no mhi_raw EFS channel "
+                "(needs scripts/modem/m300-up.sh)")
+            return
+        log("efs: responder missing, starting")
+        try:
+            subprocess.Popen(["python3", "-u", os.path.join(LIB, "efs-respond.py"),
+                              "--secs", "0", "--log", "/var/log/lmi-modem/efs.log"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except Exception as e:  # noqa: BLE001
+            log("efs: start failed: %r" % e)
+
+    # ---------- bands ----------
+
+    def nas_port(self):
+        """NAS 的 QRTR 端口，每次现查。
+
+        原来写死 47（`NAS_PORT = "47"`）。端口号是模组枚举时分配的，2026-12-05
+        模组重枚举之后 47 归了别的服务，频段锁 294 次全失败而日志只有一行 FAILED。
+        查表在 qrtr.py 里，30 秒缓存；device.conf 的 NAS_PORT= 可以钉死。
+        """
+        try:
+            port = port_of(SVC_NAS, override=NAS_PORT)
+        except Exception as e:                  # noqa: BLE001 - 查表不该拖垮看护
+            if time.time() - getattr(self, "nas_err_ts", 0) > 60:
+                self.nas_err_ts = time.time()
+                log("nas: 端口查表失败: %r" % e)
+            return 0
+        if not port and time.time() - getattr(self, "nas_miss_ts", 0) > 60:
+            self.nas_miss_ts = time.time()
+            log("nas: qrtr 表里还没有 service 3（模组没起来，或者缺 qrtr-lookup）")
+        return port
+
+    def qmi_nas(self, msg, *tlvs, **kw):
+        """发一条 NAS 请求，返回 (rc, 文本)。
+
+        文本沿用 qmi_raw.py 的格式（`result=0x0000` / `TLV 0x15 len=8 xx`），
+        调用方解析不用改；但走的是进程内 QMI，端口动态查——不再起子进程，也不再
+        有写死的端口。
+        """
+        port = self.nas_port()
+        if not port:
+            return 1, "NAS 服务还没有注册（qrtr 表里没有 service 3）"
+        req = []
+        for t in tlvs:
+            k, v = t.split(":", 1)
+            req.append((int(k, 16), bytes.fromhex(v)))
+        try:
+            with Qmi(SVC_NAS, port=port, timeout=kw.get("timeout", 25)) as q:
+                rsp = q.call(int(msg, 16), req, timeout=kw.get("timeout", 25))
+        except (RuntimeError, OSError) as e:
+            return 1, "NAS 请求失败: %s" % e
+        if rsp is None:
+            return 1, "  -> no response"
+        res, err = decode_result(rsp)
+        out = ["=== nas.%s on node %d, %d TLV(s)" % (msg, QRTR_NODE, len(rsp))]
+        for t, v in rsp:
+            out.append("     TLV 0x%02x len=%d %s" % (t, len(v), v.hex()))
+        out.append("  => result=0x%04x error=0x%04x" % (res or 0, err or 0))
+        return (0 if res == 0 else 1), "\n".join(out)
+
+    def read_tlv(self, tlv_id, length=None):
+        """One TLV of Get System Selection Preference (0x0034) as hex."""
+        rc, out = self.qmi_nas("0x34")
+        for m in re.finditer(r"TLV 0x%02x len=(\d+) ([0-9a-f]*)"
+                             % tlv_id, out):
+            if length is None or int(m.group(1)) == length:
+                return m.group(2)
+        return None
+
+    def parse_band_list(self, spec, nbits):
+        """Band list -> bitmask (band N <-> bit N-1).
+
+        None means "auto", False means the value does not parse."""
+        s = (spec or "auto").strip().lower()
+        if s in ("", "auto", "all"):
+            return None
+        bits = 0
+        for tok in re.split(r"[,\s]+", s):
+            if not tok:
+                continue
+            try:
+                n = int(tok)
+            except ValueError:
+                return False
+            if n < 1 or n > nbits:
+                return False
+            bits |= 1 << (n - 1)
+        return bits if bits else False
+
+    def _read_file(self, path):
+        try:
+            with open(path) as f:
+                return f.read().strip() or None
+        except OSError:
+            return None
+
+    def apply_bands(self, spec=None):
+        """NAS Set System Selection Preference (0x0033) TLV 0x15 = LTE band
+        mask, band N <-> bit (N-1), little endian.  Takes effect within a few
+        seconds and re-selects the cell without dropping the call (verified:
+        B3/EARFCN 1506 -> B1/EARFCN 100 with the PDP kept)."""
+        spec = CONF.get("bands", "auto") if spec is None else spec
+        bits = self.parse_band_list(spec, 64)
+        if bits is None:
+            mask = self._read_file(BANDS_ALL_PATH)
+            if not mask:
+                log("bands: %s (no captured default, modem left as is)" % spec)
+                return True
+        elif bits is False:
+            log("bands: invalid band list %r - ignored" % spec)
+            return False
+        else:
+            mask = struct.pack("<Q", bits).hex()
+            if not os.path.exists(BANDS_ALL_PATH):
+                cur = self.read_tlv(0x15, 8)
+                if cur and cur != mask:
+                    try:
+                        with open(BANDS_ALL_PATH, "w") as f:
+                            f.write(cur + "\n")
+                        log("bands: captured the unrestricted mask %s" % cur)
+                    except OSError as e:
+                        log("bands: cannot save the unrestricted mask: %s" % e)
+        rc, out = self.qmi_nas("0x33", "0x15:" + mask)
+        ok = "result=0x0000" in out
+        log("bands: %s -> 0x15:%s %s" % (spec, mask, "ok" if ok else "FAILED"))
+        if not ok:
+            log("  %s" % (out.strip().splitlines()[-1] if out.strip() else "no reply"))
+        return ok
+
+    def apply_nrbands(self, spec=None):
+        """NR5G band lock.  Set takes TLV 0x2F (SA) and 0x30 (NSA), 64 bytes
+        each (8 x u64, band N <-> bit N-1); Get reports them as 0x2C / 0x2D.
+        Both fit in one request - unlike 0x15 + 0x24, which the firmware
+        rejects with error 0x0030.
+
+        Setting these only changes the preference; whether 5G is actually used
+        still depends on coverage and on the mode preference."""
+        spec = CONF.get("nrbands", "auto") if spec is None else spec
+        bits = self.parse_band_list(spec, 512)
+        if bits is None:
+            d = self._read_file(NR_ALL_PATH) or ""
+            sa = nsa = None
+            for line in d.splitlines():
+                if line.startswith("sa="):
+                    sa = line[3:].strip()
+                elif line.startswith("nsa="):
+                    nsa = line[4:].strip()
+            if not sa or not nsa:
+                log("nrbands: %s (no captured default, modem left as is)" % spec)
+                return True
+        elif bits is False:
+            log("nrbands: invalid band list %r - ignored" % spec)
+            return False
+        else:
+            sa = nsa = bits.to_bytes(64, "little").hex()
+            if not os.path.exists(NR_ALL_PATH):
+                cur_sa, cur_nsa = self.read_tlv(0x2c, 64), self.read_tlv(0x2d, 64)
+                if cur_sa and cur_nsa and (cur_sa, cur_nsa) != (sa, nsa):
+                    try:
+                        with open(NR_ALL_PATH, "w") as f:
+                            f.write("sa=%s\nnsa=%s\n" % (cur_sa, cur_nsa))
+                        log("nrbands: captured sa=%s nsa=%s" % (cur_sa, cur_nsa))
+                    except OSError as e:
+                        log("nrbands: cannot save the unrestricted mask: %s" % e)
+        rc, out = self.qmi_nas("0x33", "0x2f:" + sa, "0x30:" + nsa)
+        ok = "result=0x0000" in out
+        log("nrbands: %s -> sa/nsa %s.. %s"
+            % (spec, sa[:32], "ok" if ok else "FAILED"))
+        if not ok:
+            log("  %s" % (out.strip().splitlines()[-1] if out.strip() else "no reply"))
+        return ok
+
+    def refresh_band(self):
+        """Serving band for the UI.  Display only: qmicli already knows how to
+        name the band class, and the daemon must not depend on parsing it out of
+        the raw TLV (0x0031 TLV 0x01 packs it in a vendor numbering).
+
+        2026-11-29: 5G SA 下 qmicli 报的是 'nr5g-78'，只认 'eutran-N' 的话
+        界面上一直是 "—"。两条都解析，RAT 一起放进 status。
+        """
+        now = time.time()
+        if now - self.last_band < 20:
+            return
+        self.last_band = now
+        rc, out = sh(["qmicli", "-d", "qrtr://3", "--nas-get-rf-band-info"],
+                     timeout=10)
+        band, rat = 0, ""
+        m = re.search(r"Active Band Class: 'eutran-(\d+)'", out)
+        if m:
+            band, rat = int(m.group(1)), "lte"
+        else:
+            m = re.search(r"Active Band Class: 'nr5g-(\d+)'", out)
+            if m:
+                band, rat = int(m.group(1)), "nr"
+        if (band, rat) != (self.band, self.band_rat):
+            label = ("n%d" % band if rat == "nr" else "B%d" % band) if band else "unknown"
+            log("band: %s" % label)
+            self.band, self.band_rat = band, rat
+
+    def refresh_signal(self):
+        """Signal strength for the panel: NAS Get Signal Info (0x004F).
+
+        顶栏一直显示 "—" 是因为 status.json 里根本没有信号字段，GNOME 扩展
+        只能退到 ModemManager（5G SA 下它从 RSSI 取值，NR 不报 RSSI，永远 0%）
+        或 AT+CSQ（这块固件答 99 99 = 未知）。2026-12-06 实测 qmicli 这条命令
+        在 5G 上能拿到 RSRP/SNR/RSRQ，所以由 daemon 直接采，写进 status.json。
+
+        用 qmicli 的文本输出而不是自己解 TLV：refresh_band() 已经是这个路子，
+        而且 5G(0x17/0x18) 和 LTE(0x10/0x11) 的 TLV 布局不同，文本是 libqmi
+        已经翻译好的，不用在这里再赌一遍偏移。解析失败保留上一次的值，不要
+        把界面清成 0。
+        """
+        now = time.time()
+        if now - self.last_signal < 20:
+            return
+        self.last_signal = now
+        rc, out = sh(["qmicli", "-d", "qrtr://3", "--nas-get-signal-info"],
+                     timeout=10)
+        if rc != 0 or "Successfully got signal info" not in out:
+            return
+
+        def grab(label, unit):
+            m = re.search(r"%s:\s*'?(-?\d+(?:\.\d+)?)'?\s*%s" % (label, unit), out)
+            return float(m.group(1)) if m else None
+
+        rsrp = grab("RSRP", "dBm")
+        snr = grab("SNR", "dB")
+        rsrq = grab("RSRQ", "dB")
+        if rsrp is None:
+            # 未注册 / 射频关掉时这条路什么也给不出，别用旧值冒充现在的信号。
+            return
+        rat = "nr" if re.search(r"^\s*5G:", out, re.M) else (
+            "lte" if re.search(r"^\s*LTE:", out, re.M) else "")
+        changed = (int(rsrp) != self.rsrp or rat != self.sig_rat)
+        self.rsrp = int(round(rsrp))
+        self.snr = round(snr, 1) if snr is not None else 0.0
+        self.rsrq = int(round(rsrq)) if rsrq is not None else 0
+        self.sig_rat = rat
+        if changed:
+            log("signal: rsrp %d dBm snr %.1f dB rsrq %d dB (%s)"
+                % (self.rsrp, self.snr, self.rsrq, rat or "?"))
+
+    def signal_pct(self):
+        """RSRP 映射成 0-100，给只看百分比的界面。
+
+        线性 -140(死) .. -80(极好)，和 GNOME 扩展里 rsrp 分支的阈值同一条线，
+        两个前端算出来的格数才一致。没有样本返回 -1，界面就知道该退到别的源。
+        """
+        if not self.rsrp:
+            return -1
+        pct = (self.rsrp + 140) * 100 // 60
+        return max(0, min(100, pct))
+
+    # ---------- downlink watchdog ----------
+
+    def iface_stat(self, name):
+        try:
+            with open("/sys/class/net/%s/statistics/%s" % (IFACE, name)) as f:
+                return int(f.read())
+        except (OSError, ValueError):
+            return None
+
+    def probe_dns(self, timeout=3):
+        """One UDP A query, bound to the modem link; an answer means the data
+        path is alive.
+
+        ICMP is useless here: the rmnet gateway does not answer pings even when
+        everything works, and some APNs drop echo.  A resolver that answers is
+        exactly what a browser needs anyway."""
+        servers = [s for s in CONF.get("dns", "").split()] or list(self.dns or [])
+        servers = [s for s in servers if re.match(r"^\d+\.\d+\.\d+\.\d+$", s)]
+        if not servers:
+            servers = ["223.5.5.5"]
+        query = (b"\x5a\x5a\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+                 b"\x07example\x03com\x00\x00\x01\x00\x01")
+        for server in servers[:2]:
+            sock = None
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE,
+                                IFACE.encode() + b"\0")
+                sock.settimeout(timeout)
+                sock.sendto(query, (server, 53))
+                while True:
+                    data, _ = sock.recvfrom(512)
+                    if len(data) >= 12 and data[:2] == query[:2]:
+                        return True
+            except OSError:
+                continue
+            finally:
+                if sock is not None:
+                    sock.close()
+        return False
+
+    def check_health(self):
+        """The PDP can outlive the data path.
+
+        After a burst of cell reselections the modem keeps the address and
+        CEREG still reads 1, while nothing is delivered any more (2026-11-28:
+        TX 1.1 MB against RX frozen at 172 328 bytes for twelve minutes,
+        OutEchos +2 / InEchoReps +0).  No WDS or NAS state shows it.
+
+        The counters alone are not enough: RX can keep ticking on pushed
+        traffic while every answer to our own requests is dropped, so the
+        verdict comes from an actual resolver round trip.  RX is only logged
+        alongside it, because a frozen counter makes the report unambiguous."""
+        if self.state != "up" or not self.since:
+            return
+        now = time.time()
+        if now - self.since < HEALTH_GRACE:
+            return
+        if now - self.health_ts < HEALTH_INTERVAL:
+            return
+        self.health_ts = now
+        rx = self.iface_stat("rx_bytes")
+        grew = self.health_rx is not None and rx is not None and rx > self.health_rx
+        if rx is not None:
+            self.health_rx = rx
+        if self.probe_dns():
+            if self.health_fails:
+                log("health: data path is back after %d failed check(s)"
+                    % self.health_fails)
+            self.health_fails = 0
+            if self.health_recovers and now - self.health_last_recover > HEALTH_FORGIVE:
+                self.health_recovers = 0
+            return
+        self.health_fails += 1
+        log("health: no resolver answer (%d/%d, rx %s)"
+            % (self.health_fails, HEALTH_MAX_FAILS,
+               "moving" if grew else "frozen"))
+        if self.health_fails >= HEALTH_MAX_FAILS:
+            self.health_fails = 0
+            self.recover_data()
+
+    # ---------- modem reset ----------
+
+    def modem_pci_dir(self):
+        """The modem's PCI function directory.
+
+        Prefer the ESOC diagnostic attribute: it only exists while
+        mhi-pci-generic is bound.  Fall back to the 17cb:0306 id so the reset
+        path still works after the driver has given up on the device.
+        """
+        base = "/sys/bus/pci/devices"
+        try:
+            names = os.listdir(base)
+        except OSError:
+            return None
+        for name in names:
+            path = os.path.join(base, name)
+            if os.path.exists(os.path.join(path, "sdx55m_esoc_diag_state")):
+                return path
+        for name in names:
+            path = os.path.join(base, name)
+            try:
+                with open(os.path.join(path, "vendor")) as f:
+                    vendor = f.read().strip()
+                with open(os.path.join(path, "device")) as f:
+                    device = f.read().strip()
+            except OSError:
+                continue
+            if vendor == "0x17cb" and device == "0x0306":
+                return path
+        return None
+
+    def modem_hard_reset(self):
+        """Take the modem off the bus so the next probe starts a new life.
+
+        Restarting lmi-modem-boot.service is NOT enough while the modem is
+        still in MISSION MODE: the script sees "already MISSION MODE - skip
+        the push" and only runs a CFUN cycle, which leaves the dead QMAP call
+        exactly where it was.  Measured 2026-11-30 21:51: attempt 3 finished
+        in 9 s, RX stayed at 0 bytes; the same modem only came back after a
+        real remove + rescan.
+
+        Writing 1 to .../remove pulls AP2MDM_STATUS low, which the hardware
+        turns into a PON reset.  The rescan then lets mhi-pci-generic run BHI
+        again, and the boot script finds a modem that needs its images.
+        """
+        dev = self.modem_pci_dir()
+        if not dev:
+            log("  reset: modem PCI function not found")
+            return False
+        rp = os.path.basename(os.path.dirname(os.path.realpath(dev)))
+        log("  reset: %s root=%s" % (os.path.basename(dev), rp))
+        try:
+            with open(os.path.join(dev, "remove"), "w") as f:
+                f.write("1\n")
+        except OSError as exc:
+            log("  reset: remove failed: %s" % exc)
+            return False
+        time.sleep(3)
+        try:
+            with open("/sys/bus/pci/devices/%s/rescan" % rp, "w") as f:
+                f.write("1\n")
+        except OSError as exc:
+            log("  reset: rescan failed: %s" % exc)
+            return False
+        return True
+
+    def cfun_cycle(self):
+        """Full RF cycle.  This is what actually brought the link back on
+        2026-11-28: the modem held a PDP that no client-side rebuild could
+        revive, and re-attaching handed out a fresh address."""
+        log("health: RF cycle CFUN=0/1")
+        rc, _ = sh(["lmi-at", "--force", "AT+CFUN=0"], timeout=40)
+        log("  CFUN=0 rc=%d" % rc)
+        time.sleep(12)
+        rc, _ = sh(["lmi-at", "--force", "AT+CFUN=1"], timeout=40)
+        log("  CFUN=1 rc=%d" % rc)
+        for _ in range(20):
+            if self.modem_registered():      # CEREG 或 C5GREG，5G SA 也认
+                log("  registered again")
+                break
+            time.sleep(3)
+        time.sleep(3)
+
+    def reload_firmware(self):
+        """重新推一遍固件。服务名是设备级的：lmi 用 lmi-modem-boot.service，
+        enuma 没有这个脚本（它的模组由 mhiraw/efsrespond 那套拉起），device.conf
+        里把 MODEM_BOOT_SERVICE 写空就会跳过，而不是每次刷一条 command not found。
+        """
+        unit = _DEV.get("MODEM_BOOT_SERVICE", "lmi-modem-boot.service").strip()
+        if not unit:
+            log("固件重推：本设备没有配 MODEM_BOOT_SERVICE，跳过")
+            return
+        sh(["systemctl", "restart", "--no-block", unit], timeout=30)
+
+    def recover_data(self):
+        """Escalate: rebuild the call, then cycle the RF, then reload the
+        firmware.  Each step costs more, so only take the next one when the
+        previous did not hold."""
+        self.health_recovers += 1
+        self.health_last_recover = time.time()
+        n = self.health_recovers
+        log("health: recovering data (attempt %d)" % n)
+        if n == 1:
+            self.set_state("reconnecting", "no downlink")
+            self.reconnect()
+            return
+        self.stop_holder()
+        self.unconfigure_link()
+        self.ip = self.gw = self.since = None
+        self.prefix = None
+        if n == 2:
+            self.set_state("reconnecting", "no downlink, RF cycle")
+            self.cfun_cycle()
+        else:
+            log("health: still no downlink, reloading the modem firmware")
+            self.set_state("reconnecting", "no downlink, modem reset")
+            # The service alone would skip the push (modem still in MISSION
+            # MODE), so drop the PCI function first: that is the PON reset.
+            self.modem_hard_reset()
+            self.reload_firmware()
+        self.wake.set()
+
+    # ---------- call ----------
+
+    def modem_registered(self):
+        """Is the modem attached?  None when AT cannot tell.
+
+        AT+CEREG? is answered even while CFUN=0, so this is the cheap way to
+        tell "no network" apart from "call setup is broken".  None means the
+        relay is unreachable, which must not block the call: the data path can
+        outlive lmi-atd.
+
+        2026-11-29: 新基带（MPSS 14515.35）会停在 5G SA，这时 LTE 根本没注册
+        （+CEREG 一直 0,0），只有 +C5GREG 是 1。只看 CEREG 会把「已经在 5G 上」
+        当成「没网络」，数据永远起不来。
+
+        2026-12-05: +C5GREG 会过期。模组整条链路掉线后（+CGATT 0、+CSQ 99,99、
+        +CEREG 0,0），它仍然回 +C5GREG: 0,1，于是 wait_registration() 放行、开
+        PDP 必失败，日志变成无限的 "setup failure" 重连。+CGATT 是 PS 附着状态，
+        掉线就是 0、CFUN=0 时回 ERROR，不会撒谎，所以让它先说话；它不回答时才
+        退回原来的 CEREG -> C5GREG 顺序。
+        """
+        rc, out = sh(["lmi-at", "AT+CGATT?"], timeout=20)
+        m = re.search(r"\+CGATT: (\d+)", out)
+        if m:
+            return m.group(1) == "1"
+        if re.search(r"ERROR", out):
+            # 射频没起来（CFUN=0）或注册被拒时 CGATT 回 ERROR：模组活着但不
+            # 附着，不能交给下面可能过期的注册状态去判断。
+            return False
+        # CGATT 根本没回答（继电器超时、socket 没了）才退回注册状态。
+        rc, out = sh(["lmi-at", "AT+CEREG?"], timeout=20)
+        m = re.search(r"\+CEREG: \d+,(\d+)", out)
+        if m and m.group(1) in ("1", "5"):     # 1 home, 5 roaming
+            return True
+        rc, out5 = sh(["lmi-at", "AT+C5GREG?"], timeout=20)
+        m5 = re.search(r"\+C5GREG: \d+,(\d+)", out5)
+        if m5:
+            return m5.group(1) in ("1", "5")
+        if re.search(r"ERROR", out5):
+            return False
+        # AT 完全不可用（比如 enuma 根本没装中继）：native 后端可以直接问 NAS。
+        return self.backend.registered()
+
+    def wait_registration(self):
+        """Gate call setup on the modem being attached.  True = go ahead."""
+        now = time.time()
+        if now - self.reg_ts < REG_INTERVAL:
+            self.wake.wait(2)
+            self.wake.clear()
+            return False
+        self.reg_ts = now
+        reg = self.modem_registered()
+        if reg is not False:
+            if self.reg_since:
+                log("registration: attached after %ds" % (now - self.reg_since))
+                self.reg_since = 0.0
+                self.reg_log_ts = 0.0
+            self.reg_cycles = 0
+            self.reg_escalate_ts = 0.0
+            return True
+        if not self.reg_since:
+            self.reg_since = now
+            self.reg_log_ts = now
+            log("registration: waiting for the modem to attach")
+        elif now - self.reg_log_ts >= REG_LOG_INTERVAL:
+            self.reg_log_ts = now
+            log("registration: still waiting (%ds)" % (now - self.reg_since))
+
+        # The modem can sit here forever with the RF up and AT answering: it
+        # never attaches, so no amount of retrying the call helps.  Escalate on
+        # a timer -- CFUN=0/1 brought it straight back on 2026-12-05, and a
+        # firmware reload is the last resort.
+        stuck = now - self.reg_since
+        if stuck >= REG_ESCALATE and now - self.reg_escalate_ts >= REG_ESCALATE:
+            self.reg_escalate_ts = now
+            self.reg_cycles += 1
+            if self.reg_cycles <= REG_MAX_CYCLES:
+                log("registration: %ds without attach, RF cycle (attempt %d)"
+                    % (int(stuck), self.reg_cycles))
+                self.cfun_cycle()
+            else:
+                log("registration: %d RF cycles did not attach, reloading firmware"
+                    % REG_MAX_CYCLES)
+                self.reg_cycles = 0
+                self.modem_hard_reset()
+                self.reload_firmware()
+            self.reg_since = 0.0
+            self.wake.wait(3)
+            self.wake.clear()
+            return False
+
+        self.set_state("starting", "waiting for network registration")
+        self.wake.wait(REG_INTERVAL)
+        self.wake.clear()
+        return False
+
+    def stop_holder(self):
+        """撤链：统一入口，按后端分派（m300 收子进程，native 发 0x0021）。"""
+        self.backend.close()
+
+    def stop_holder_m300(self):
+        h = self.holder
+        self.holder = None
+        if not h or h.poll() is not None:
+            return
+        try:
+            h.terminate()
+            h.wait(timeout=8)
+        except Exception:  # noqa: BLE001
+            try:
+                h.kill()
+                h.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def parse_log(self):
+        ip = gw = mask = None
+        dns = []
+        prefix = None
+        try:
+            with open(CALL_LOG) as f:
+                for line in f:
+                    m = _call_re.match(line.strip())
+                    if m:
+                        ip, gw, mask = m.group(1), m.group(2), m.group(3)
+                        try:
+                            dns = json.loads(m.group(4).replace("'", '"'))
+                        except ValueError:
+                            dns = re.findall(r"\d+\.\d+\.\d+\.\d+", m.group(4))
+                    m = _up_re.match(line.strip())
+                    if m:
+                        prefix = int(m.group(2))
+        except OSError:
+            pass
+        return ip, gw, mask, dns, prefix
+
+    # ---------- NetworkManager ----------
+
+    def nm_enabled(self):
+        return CONF.get("nm", "1") == "1"
+
+    def nm_profile_exists(self):
+        rc, out = sh(["nmcli", "-t", "-f", "NAME", "con", "show"], timeout=15)
+        return rc == 0 and self.nm_profile in out.splitlines()
+
+    def nm_ensure_profile(self):
+        if self.nm_profile_exists():
+            return True
+        # "ipv4.method manual" is rejected at creation time unless an address
+        # is supplied, so create the profile inert and let nm_apply() fill in
+        # the address, gateway and DNS before the first activation.
+        rc, out = sh(["nmcli", "con", "add", "type", "ethernet",
+                      "con-name", self.nm_profile, "ifname", IFACE,
+                      "ipv4.method", "disabled", "ipv6.method", "disabled",
+                      "connection.autoconnect", "no"], timeout=30)
+        log("nm: create %s rc=%d %s" % (self.nm_profile, rc, out.strip()[-160:]))
+        return rc == 0
+
+    def nm_apply(self, ip, prefix, gw, dns):
+        servers = CONF.get("dns", "").split() or dns[:2]
+        args = ["nmcli", "con", "mod", self.nm_profile,
+                "ipv4.method", "manual",
+                "ipv4.addresses", "%s/%d" % (ip, prefix),
+                "ipv4.route-metric", CONF["metric"],
+                "ipv4.never-default", "no",
+                "ipv6.method", "disabled",
+                "connection.autoconnect", "no"]
+        if gw and gw != "0.0.0.0":
+            args += ["ipv4.gateway", gw]
+        if servers:
+            args += ["ipv4.dns", ",".join(servers)]
+        if CONF.get("mtu"):
+            args += ["802-3-ethernet.mtu", CONF["mtu"]]
+        rc, out = sh(args, timeout=30)
+        if rc != 0:
+            log("nm: con mod rc=%d %s" % (rc, out.strip()[-200:]))
+            return False
+        rc, out = sh(["nmcli", "con", "up", self.nm_profile], timeout=60)
+        log("nm: activate rc=%d %s" % (rc, out.strip()[-160:]))
+        return rc == 0
+
+    def nm_down(self):
+        sh(["nmcli", "con", "down", self.nm_profile], timeout=30)
+        self.nm_path = None
+        self.nm_down_since = 0.0
+
+    def nm_user_active(self):
+        now = time.time()
+        if now - self.last_nm < 3:
+            return False
+        self.last_nm = now
+        p = nm_device_path()
+        if not p:
+            return False
+        self.nm_path = p
+        return nm_device_state(p) == NM_ACTIVATED
+
+    def watch_nm(self):
+        """A deactivation from the desktop UI means "off"; an activation while
+        we are off means "on".  Debounced so a transient state change during
+        our own nmcli calls cannot fight the supervisor."""
+        if not self.nm_managed:
+            return
+        if not os.path.exists("/sys/class/net/%s" % IFACE):
+            # NM deactivates the profile by itself when the interface vanishes,
+            # which is not the user turning data off: on 2026-11-29 a modem
+            # crash did exactly that and left the daemon "off" for good, so the
+            # auto-reload below would have revived the modem with data still
+            # down.
+            self.nm_down_since = 0.0
+            return
+        now = time.time()
+        if now - self.last_nm < 2:
+            return
+        self.last_nm = now
+        if self.nm_path is None:
+            self.nm_path = nm_device_path()
+        if not self.nm_path:
+            return
+        if nm_device_state(self.nm_path) == NM_ACTIVATED:
+            self.nm_down_since = 0.0
+            return
+        if not self.nm_down_since:
+            self.nm_down_since = now
+            return
+        if now - self.nm_down_since > 6:
+            self.nm_down_since = 0.0
+            # 2026-11-29: 开机重试时模组被复位、网卡重新出现但还没激活，
+            # 这里就当成“用户在桌面上关了数据”，把 enabled 文件删掉，
+            # 之后数据再也没起来（08:31 实测）。lmi-modem-boot 正在跑就说明
+            # 是我们自己在折腾模组，不是用户操作。
+            rc, out = sh(["systemctl", "is-active", "lmi-modem-boot.service"],
+                         timeout=10)
+            if out.strip() in ("active", "activating", "reloading"):
+                return
+            log("nm: link deactivated from the desktop, stopping the call")
+            self.set_enabled(False)
+
+    # ---------- link ----------
+
+    def configure_link(self, dns):
+        sh(["ip", "link", "set", IFACE, "up"])
+        mtu = CONF.get("mtu", "")
+        if mtu:
+            sh(["ip", "link", "set", "dev", IFACE, "mtu", mtu])
+        if self.nm_enabled() and self.nm_ensure_profile() and \
+                self.nm_apply(self.ip, self.prefix, self.gw, dns):
+            self.nm_managed = True
+            log("link: NetworkManager owns %s (%s)" % (IFACE, self.nm_profile))
+            return
+        self.nm_managed = False
+        log("link: manual ip/route fallback")
+        # A metric change at runtime has to remove the route the old value
+        # installed: "ip route replace" keys on the metric too, so otherwise
+        # the stale, lower-metric default would keep winning.
+        if self.metric_applied and self.metric_applied != CONF["metric"]:
+            sh(["ip", "route", "del", "default", "dev", IFACE,
+                "metric", self.metric_applied])
+        sh(["ip", "route", "replace", "default", "dev", IFACE,
+            "metric", CONF["metric"]])
+        self.metric_applied = CONF["metric"]
+        servers = CONF.get("dns", "").split() or dns[:2]
+        if servers:
+            sh(["resolvectl", "dns", IFACE] + servers)
+            sh(["resolvectl", "domain", IFACE, "~."])
+            log("dns: %s" % " ".join(servers))
+        rc, out = sh(["ip", "-4", "addr", "show", IFACE])
+        for line in out.splitlines():
+            if "inet " in line:
+                log("link: %s" % line.strip())
+
+    def unconfigure_link(self):
+        if self.nm_managed:
+            self.nm_down()
+        sh(["ip", "route", "del", "default", "dev", IFACE,
+            "metric", self.metric_applied or CONF["metric"]])
+        sh(["resolvectl", "revert", IFACE])
+        sh(["ip", "addr", "flush", "dev", IFACE])
+        self.nm_managed = False
+        self.metric_applied = None
+
+    def start_call(self):
+        """建链：按后端拿一个 Bearer，然后把主机侧配起来。True = 成功。"""
+        self.set_state("starting")
+        try:
+            b = self.backend.open()
+        except RuntimeError as e:
+            log("call setup failed: %s" % e)
+            self.backend.close()
+            return False
+        self.ip, self.gw, self.prefix = b.ip, b.gw, b.prefix
+        self.dns = b.dns
+        self.since = time.time()
+        self.calls += 1
+        self.configure_link(b.dns)
+        self.health_ts = 0.0
+        self.health_rx = None
+        self.health_fails = 0
+        log("health: watchdog armed (%ds interval, %d strikes)"
+            % (HEALTH_INTERVAL, HEALTH_MAX_FAILS))
+        self.set_state("up")
+        log("call up: %s/%s gw %s dns %s"
+            % (b.ip, b.prefix, b.gw, " ".join(b.dns)))
+        return True
+
+    def start_call_m300(self):
+        """Spawn holder, wait for CALL_UP, return the bearer."""
+        os.makedirs(RUN, exist_ok=True)
+        for p in (CALL_LOG, HOLDER_OUT):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        cmd = ["python3", "-u", os.path.join(LIB, "m300-hold.py"),
+               "--no-stop", "--mux", CONF["mux"], "--rebind",
+               "--secs", "86400", "--frame", "qmap", "--interval", "5",
+               "--profile", CONF["profile"], "--apn", CONF["apn"],
+               "--exit-on-release", "--log", CALL_LOG]
+        out = open(HOLDER_OUT, "ab")
+        try:
+            self.holder = subprocess.Popen(
+                cmd, stdout=out, stderr=subprocess.STDOUT,
+                env=dict(os.environ, SM_MODEM_IFACE=IFACE,
+                         SM_MHI_CTRL=_DEV.get("MHI_CTRL", "mhi0")))
+        finally:
+            out.close()
+
+        deadline = time.time() + 75
+        while time.time() < deadline:
+            ip, gw, mask, dns, prefix = self.parse_log()
+            if ip and prefix is not None:
+                return data_backends.Bearer(ip, gw, prefix, None, dns)
+            if self.holder.poll() is not None:
+                log("holder died during setup rc=%s" % self.holder.returncode)
+                break
+            time.sleep(0.5)
+
+        tail = ""
+        try:
+            with open(CALL_LOG) as f:
+                tail = " | ".join(f.read().strip().splitlines()[-3:])
+        except OSError:
+            pass
+        self.stop_holder()
+        raise RuntimeError("holder 没有回报地址: %s" % tail)
+
+    # ---------- control ----------
+
+    def set_enabled(self, on):
+        with self.lock:
+            self.enabled = bool(on)
+        try:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            if on:
+                open(ENABLED_PATH, "w").write("1\n")
+            else:
+                try:
+                    os.unlink(ENABLED_PATH)
+                except OSError:
+                    pass
+        except OSError as e:
+            log("persist failed: %s" % e)
+        log("enabled=%s" % bool(on))
+        self.write_status()
+        self.wake.set()
+        return self.status()
+
+    def get_config(self):
+        return {k: CONF[k] for k in ("apn", "profile", "mux", "metric", "mtu",
+                                     "dns", "nm", "nm_profile", "bands",
+                                     "nrbands") if k in CONF}
+
+    def set_config(self, items):
+        allowed = ("apn", "profile", "mux", "metric", "mtu", "dns", "nm",
+                   "nm_profile", "bands", "nrbands")
+        changed = []
+        for k, v in items.items():
+            if k not in allowed:
+                continue
+            if k == "dns":
+                v = v.replace(",", " ").strip()
+            if k in ("bands", "nrbands"):
+                v = v.replace(" ", "").strip().lower() or "auto"
+                if self.parse_band_list(v, 64 if k == "bands" else 512) is False:
+                    log("config: rejected %s=%r" % (k, v))
+                    continue
+            if CONF.get(k) != v:
+                CONF[k] = v
+                changed.append(k)
+        if changed:
+            save_conf()
+            self.nm_profile = CONF.get("nm_profile", "lmi-modem")
+            self.backend.reconfigure(apn=CONF.get("apn"), profile=CONF.get("profile"),
+                                     mux=CONF.get("mux"),
+                                     dns_override=CONF.get("dns", "").split())
+            log("config updated: %s" % ", ".join(changed))
+            # A band change re-selects the cell on the live PDP; there is no
+            # need to tear the call down for it.
+            if "bands" in changed or "nrbands" in changed:
+                ok_lte = self.apply_bands()
+                ok_nr = self.apply_nrbands()
+                self.bands_done = ok_lte and ok_nr
+            if self.enabled and [k for k in changed if k not in ("bands", "nrbands")]:
+                # rebuild with the new parameters
+                self.stop_holder()
+                self.unconfigure_link()
+                self.ip = self.gw = self.since = None
+                self.prefix = None
+                self.wake.set()
+        return self.status()
+
+    def toggle(self):
+        return self.set_enabled(not self.enabled)
+
+    def reconnect(self):
+        log("manual reconnect")
+        self.stop_holder()
+        self.unconfigure_link()
+        self.wake.set()
+        return self.status()
+
+    # ---------- supervisor ----------
+
+    def check_modem(self):
+        """Reload the firmware when the modem has vanished from the bus.
+
+        A firmware crash (ims:0xb9) leaves the PCI function present but its
+        MHI instance without channels, so no netdev ever appears and nothing
+        else on the host notices: the boot timer is OnBootSec-only.  Nothing
+        here can tell "crashed" from "being flashed by hand", hence the grace
+        period and the backoff."""
+        if os.path.exists("/sys/class/net/%s" % IFACE):
+            if self.gone_since:
+                log("modem: %s is back after %ds"
+                    % (IFACE, int(time.time() - self.gone_since)))
+            self.gone_since = self.gone_next = 0.0
+            self.gone_tries = 0
+            return
+        now = time.time()
+        if not self.gone_since:
+            self.gone_since = now
+            log("modem: %s is gone, waiting %ds before reloading the firmware"
+                % (IFACE, GONE_GRACE))
+            return
+        if now - self.gone_since < GONE_GRACE or now < self.gone_next:
+            return
+        rc, out = sh(["systemctl", "is-active", "lmi-modem-boot.service"],
+                     timeout=10)
+        if out.strip() in ("active", "activating", "reloading"):
+            # The health watchdog or an operator is already pushing images;
+            # look again in a bit instead of starting a second run.
+            self.gone_next = now + 30
+            return
+        self.gone_tries += 1
+        wait = GONE_BACKOFF[min(self.gone_tries - 1, len(GONE_BACKOFF) - 1)]
+        self.gone_next = now + wait
+        log("modem: gone for %ds, reloading the firmware (attempt %d, next in %ds)"
+            % (now - self.gone_since, self.gone_tries, wait))
+        sh(["systemctl", "start", "--no-block", "lmi-modem-boot.service"],
+           timeout=30)
+
+    def supervise(self):
+        while self.running:
+            try:
+                self._tick()
+            except Exception as e:  # noqa: BLE001
+                log("tick error: %r" % e)
+                self.set_state("error", str(e))
+                time.sleep(5)
+
+    def _tick(self):
+        self.check_modem()
+
+        if self.enabled:
+            self.ensure_efs()
+
+        if not self.enabled:
+            if self.state == "off" and self.nm_user_active():
+                log("nm: link activated from the desktop, starting the call")
+                self.set_enabled(True)
+                return
+            if self.state != "off":
+                self.stop_holder()
+                self.unconfigure_link()
+                self.ip = self.gw = self.since = None
+                self.prefix = None
+                self.set_state("off")
+            self.wake.wait(2)
+            self.wake.clear()
+            return
+
+        if self.backend.has_call() and self.backend.alive():
+            self.watch_nm()
+            self.refresh_band()
+            self.refresh_signal()
+            self.check_health()
+            self.write_status()
+            self.wake.wait(2)
+            self.wake.clear()
+            return
+
+        if self.backend.has_call():
+            log("call ended (backend %s)" % self.backend.name)
+            self.backend.close()
+            self.unconfigure_link()
+            self.ip = self.gw = self.since = None
+            self.set_state("reconnecting")
+
+        if not self.wait_iface(5):
+            detail = "modem not ready (no %s)" % IFACE
+            if self.gone_tries:
+                detail += ", firmware reload attempt %d" % self.gone_tries
+            self.set_state("error", detail)
+            self.wake.wait(10)
+            self.wake.clear()
+            return
+
+        # A modem that rebooted (ERRFATAL + Sahara reload, or any reset) comes
+        # back with raw-ip endpoints and aggregation off, and then silently
+        # drops every downlink frame: the driver still frames uplink with a
+        # QMAP header, so TX counts up while RX stays at 0 (m412: 107 TX / 0 RX
+        # until the daemon was restarted by hand).  format_done is per-process,
+        # so it has to be invalidated when the netdev instance changed.
+        tag = self.iface_tag()
+        if self.format_done and tag and self.fmt_tag and tag != self.fmt_tag:
+            log("endpoint: %s is a new instance (mac %s -> %s), re-applying format"
+                % (IFACE, self.fmt_tag, tag))
+            self.format_done = False
+            self.bands_done = False
+            self.bands_next = 0.0
+            self.band_fails = 0
+
+        if not self.format_done:
+            self.format_done = self.backend.prepare()
+
+        # Band lock lives on the modem and a firmware boot resets the NAS
+        # preference along with the endpoints, so it is replayed here.
+        #
+        # 端口由 qrtr.py 现查（NAS 服务号 3），不再写死：2026-12-05 那个写死的
+        # 47 在模组重枚举之后归了别的服务，294 次请求全部失败，日志只有一行
+        # FAILED。查不到端口就先退避，模组下次枚举时表会刷新。
+        if not self.bands_done and time.time() >= self.bands_next:
+            ok_lte = self.apply_bands()
+            ok_nr = self.apply_nrbands()
+            self.bands_done = ok_lte and ok_nr
+            if not self.bands_done:
+                self.band_fails += 1
+                self.bands_next = time.time() + min(300, 30 * self.band_fails)
+
+        if not self.wait_registration():
+            return
+
+        ok = self.start_call()
+        if ok:
+            self.fails = 0
+            return
+
+        self.fails += 1
+        log("setup failure %d" % self.fails)
+        # native 后端能分辨「网络慢」和「数据面楔死」：0x002D 不应答，或者它说
+        # 「没呼叫」而 0x0022 仍说有承载，才是真的楔死——重试再多次也没用
+        # （2026-12-05 实测：卸载 mhi_net 重载试过一次成功、第二次连 START 都
+        # 收不到）。单纯的 START 被网络拒（0x000e）不算，等注册就好。
+        if self.backend.name == "native" and self.backend.wedged():
+            if time.time() - self.wedge_logged > 120:
+                self.wedge_logged = time.time()
+                log("data path wedged: 0x002D 无应答或与 0x0022 矛盾，"
+                    "重新建链不会好转，等模组重启")
+            self.set_state("error", "数据面楔死，需要重启模组")
+            self.wake.wait(60)
+            self.wake.clear()
+            return
+        # 反复被拒（每次都是 CallFailed）说明模组在这个小区上起不来，别 3 秒
+        # 一次地撞；拉长到 60 s，等小区/注册状态变了再试。
+        if self.fails >= 6:
+            log("start refused %d times in a row; backing off 60 s" % self.fails)
+            self.fails = 0
+            self.set_state("reconnecting", "modem refuses START")
+            self.wake.wait(60)
+            self.wake.clear()
+            return
+        if self.fails >= 3:
+            log("re-initialising endpoint after %d failures" % self.fails)
+            self.format_done = False
+            self.fails = 0
+            self.set_state("reconnecting", "re-initialising")
+            self.wake.wait(5)
+        else:
+            self.set_state("reconnecting", "retrying")
+            self.wake.wait(3)
+        self.wake.clear()
+
+
+class ControlHandler(socketserver.StreamRequestHandler):
+    daemon = None
+
+    def handle(self):
+        try:
+            line = self.rfile.readline(256).decode(errors="replace").strip()
+        except OSError:
+            return
+        cmd = line.split()[0] if line else "status"
+        d = self.daemon
+        if cmd == "config":
+            self._send({"status": d.status(), "config": d.get_config()})
+            return
+        if cmd == "set":
+            items = {}
+            for tok in line.split()[1:]:
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    items[k] = v
+            self._send({"status": d.set_config(items), "config": d.get_config()})
+            return
+        if cmd == "on":
+            st = d.set_enabled(True)
+        elif cmd == "off":
+            st = d.set_enabled(False)
+        elif cmd == "toggle":
+            st = d.toggle()
+        elif cmd == "reconnect":
+            st = d.reconnect()
+        else:
+            st = d.status()
+        self._send(st)
+
+    def _send(self, obj):
+        try:
+            self.wfile.write((json.dumps(obj) + "\n").encode())
+        except OSError:
+            pass
+
+
+class ControlServer(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def main():
+    load_conf()
+    os.makedirs(RUN, exist_ok=True)
+    os.makedirs(STATE_DIR, exist_ok=True)
+    os.makedirs("/var/log/lmi-modem", exist_ok=True)
+    d = Daemon()
+    ControlHandler.daemon = d
+
+    try:
+        os.unlink(SOCK_PATH)
+    except OSError:
+        pass
+    srv = ControlServer(SOCK_PATH, ControlHandler)
+    try:
+        gid = grp.getgrnam("armada").gr_gid
+        os.chown(SOCK_PATH, 0, gid)
+        os.chmod(SOCK_PATH, 0o660)
+    except (KeyError, OSError) as e:
+        log("socket perms: %s" % e)
+        os.chmod(SOCK_PATH, 0o666)
+
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def on_term(_sig, _frm):
+        d.running = False
+        d.wake.set()
+        srv.shutdown()
+
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+
+    log("started, enabled=%s" % d.enabled)
+    d.write_status()
+    d.supervise()
+
+    d.stop_holder()
+    d.unconfigure_link()
+    try:
+        os.unlink(SOCK_PATH)
+    except OSError:
+        pass
+    log("stopped")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,551 @@
+#!/usr/bin/env python3
+"""lmi-data - control the SDX55M mobile data link.
+
+Same CLI and status file as lmi's modemd, backed by wds-up.service. Written so
+that a future lmi-modemd port can replace the backend without the front-end or
+the GNOME extension noticing.
+
+    lmi-data [status|on|off|toggle|reconnect|config|set ...]
+    lmi-data serve
+
+State is published as JSON in /run/lmi-modem/status.json:
+    state   off / starting / up / reconnecting / error
+    enabled true when the user wants the link up
+    ip, prefix, gw, uptime, calls, error
+The socket /run/lmi-modem/control.sock speaks one JSON line per request, same
+as lmi's daemon, so lmi-modem-settings works unmodified:
+
+    config                                  -> {"status": ..., "config": ...}
+    status                                  -> {...}
+    on / off / toggle / reconnect            -> new status
+    set apn=.. profile=.. mux=.. metric=..
+        mtu=.. dns=..                        -> {"status": .., "config": ..}
+
+Configuration lives in /etc/lmi-modem.conf, which wds-up.py also reads, so the
+GUI, the CLI and the daemon agree on one set of parameters.
+"""
+import json
+import os
+import shlex
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+RUN = "/run/lmi-modem"
+STATE_DIR = "/var/lib/lmi-modem"
+STATUS_PATH = os.path.join(RUN, "status.json")
+SOCK_PATH = os.path.join(RUN, "control.sock")
+ENABLED_PATH = os.path.join(STATE_DIR, "enabled")
+CONF_PATH = os.environ.get("SM_CONF", "/etc/lmi-modem.conf")
+SERVICE = "wds-up.service"
+IFACE = os.environ.get("SM_MODEM_IFACE", "mhi_hwip0")
+
+FIELDS = ("apn", "profile", "mux", "metric", "mtu", "dns", "bands", "nrbands")
+DEFAULTS = {"apn": "CMNET", "profile": "1", "mux": "0",
+            "metric": "700", "mtu": "0", "dns": "",
+            "bands": "auto", "nrbands": "auto"}
+# Written to /var/lib/lmi-modem on the first restriction, then replayed for
+# "auto": the modem's own unrestricted mask is device state, not a constant
+# we can guess (writing all-ones answers Internal on this firmware).
+BANDS_ALL = os.path.join(STATE_DIR, "bands.default")
+NR_ALL = os.path.join(STATE_DIR, "nrbands.default")
+BANDS_LIB = "/usr/local/lib/lmi-modem/lmi-bands.py"
+
+LOCK = threading.Lock()
+
+
+def sh(cmd, timeout=20):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, str(e)
+
+
+def active():
+    rc, _ = sh(["systemctl", "is-active", "--quiet", SERVICE], 10)
+    return rc == 0
+
+
+def enabled():
+    try:
+        with open(ENABLED_PATH) as f:
+            return f.read().strip() == "1"
+    except OSError:
+        return active()
+
+
+def set_enabled(v):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(ENABLED_PATH, "w") as f:
+        f.write("1" if v else "0")
+
+
+# ------------------------------------------------------------------ config
+
+def read_conf():
+    """Current parameters, defaults filled in for anything not yet written."""
+    cfg = dict(DEFAULTS)
+    try:
+        with open(CONF_PATH) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip().lower()
+                # EP is derived, not user editable; metric is host-side only.
+                if k in ("apn", "mux", "mtu", "dns", "bands", "nrbands"):
+                    cfg[k] = v.strip().strip('"').strip("'")
+                elif k == "profile":
+                    cfg["profile"] = v.strip()
+                elif k == "metric":
+                    cfg["metric"] = v.strip()
+    except OSError:
+        pass
+    # wds-up names the profile's endpoint pair explicitly.
+    try:
+        with open(CONF_PATH) as f:
+            for line in f:
+                if line.strip().lower().startswith("ep="):
+                    cfg["_ep"] = line.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return cfg
+
+
+def write_conf(cfg):
+    """Rewrite the file, keeping comments and unknown keys in place."""
+    keys = {k.upper() + "=" for k in FIELDS}
+    lines, seen = [], set()
+    try:
+        with open(CONF_PATH) as f:
+            for line in f:
+                s = line.strip()
+                hit = next((k for k in keys if s.upper().startswith(k)), None)
+                if hit:
+                    name = hit[:-1].lower()
+                    lines.append('%s=%s\n' % (hit[:-1], cfg[name]))
+                    seen.add(name)
+                else:
+                    lines.append(line)
+    except OSError:
+        lines = ["# SDX55M data link parameters (written by lmi-data)\n"]
+    for k in FIELDS:
+        if k not in seen:
+            lines.append('%s=%s\n' % (k.upper(), cfg[k]))
+    tmp = CONF_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        f.writelines(lines)
+    os.replace(tmp, CONF_PATH)
+
+
+# ------------------------------------------------------------------ bands
+
+def _bands_lib():
+    """Import lmi-bands.py from its install path (it is not a package)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("lmi_bands", BANDS_LIB)
+    if spec is None:
+        raise RuntimeError("lmi-bands.py not installed at %s" % BANDS_LIB)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _read_hex(path):
+    try:
+        with open(path) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def apply_bands(lte, nr):
+    """Write the LTE and NR masks over QMI NAS.  Does not rebuild the call.
+
+    "auto" replays the mask captured on the first restriction; if that was
+    never captured the modem is left exactly as it is, because guessing the
+    unrestricted set is worse than doing nothing (all-ones is rejected).
+    """
+    lib = _bands_lib()
+    msg = []
+
+    if lte is not None:
+        cur = lib.read_masks()
+        if lte.strip().lower() in ("", "auto", "all"):
+            saved = _read_hex(BANDS_ALL)
+            if not saved:
+                cur_lte = cur[0]
+                if cur_lte:
+                    with open(BANDS_ALL, "w") as f:
+                        f.write(cur_lte + "\n")
+                    saved = cur_lte
+                msg.append("lte: no captured default, left as is")
+            if saved:
+                lib._qmi(lib.NAS_PORT, lib.NAS_SET_SSP,
+                         [(0x15, bytes.fromhex(saved))])
+                msg.append("lte: auto -> %s" % saved)
+        else:
+            if not _read_hex(BANDS_ALL) and cur[0]:
+                with open(BANDS_ALL, "w") as f:
+                    f.write(cur[0] + "\n")
+            msg.append("lte: %s -> %s" % (lte, lib.set_lte(lte)))
+
+    if nr is not None:
+        cur = lib.read_masks()
+        if nr.strip().lower() in ("", "auto", "all"):
+            saved = _read_hex(NR_ALL)
+            if not saved and cur[1] and cur[2]:
+                with open(NR_ALL, "w") as f:
+                    f.write("sa=%s\nnsa=%s\n" % (cur[1], cur[2]))
+                saved = open(NR_ALL).read()
+            if saved:
+                sa = nsa = None
+                for line in saved.splitlines():
+                    if line.startswith("sa="):
+                        sa = line[3:].strip()
+                    elif line.startswith("nsa="):
+                        nsa = line[4:].strip()
+                if sa and nsa:
+                    lib._qmi(lib.NAS_PORT, lib.NAS_SET_SSP,
+                             [(0x2F, bytes.fromhex(sa)),
+                              (0x30, bytes.fromhex(nsa))])
+                    msg.append("nr: auto restored")
+                else:
+                    msg.append("nr: no captured default, left as is")
+            else:
+                msg.append("nr: no captured default, left as is")
+        else:
+            if not _read_hex(NR_ALL) and cur[1] and cur[2]:
+                with open(NR_ALL, "w") as f:
+                    f.write("sa=%s\nnsa=%s\n" % (cur[1], cur[2]))
+            msg.append("nr: %s -> %s" % (nr, lib.set_nr(nr)))
+
+    return msg
+
+
+def apply_set(args):
+    """set apn=.. mux=.. bands=.. etc.
+
+    Connection parameters are persisted and then rebuild the call.  Band
+    lists go straight to QMI NAS and deliberately do NOT rebuild: the write
+    takes effect in place and keeps the PDP, so tearing the call down would
+    only cause an outage.
+    """
+    cfg = read_conf()
+    band_args = {}
+    conn_changed = False
+    for tok in shlex.split(args):
+        if "=" not in tok:
+            raise ValueError("expected key=value, got %r" % tok)
+        k, v = tok.split("=", 1)
+        k = k.strip().lower()
+        if k not in FIELDS:
+            raise ValueError("unknown field %r" % k)
+        v = v.strip()
+        if k in ("profile", "mux", "metric", "mtu"):
+            if v == "":
+                raise ValueError("%s must be an integer" % k)
+            try:
+                int(v)
+            except ValueError:
+                raise ValueError("%s must be an integer, got %r" % (k, v))
+        if k == "apn" and not v:
+            raise ValueError("apn must not be empty")
+        if k in ("bands", "nrbands"):
+            band_args[k] = v
+        else:
+            conn_changed = True
+        cfg[k] = v
+    write_conf(cfg)
+
+    if band_args:
+        apply_bands(band_args.get("bands"), band_args.get("nrbands"))
+    if conn_changed or not band_args:
+        set_enabled(True)
+    sh(["systemctl", "restart", SERVICE], 60)
+    return {"status": status(), "config": public_conf(cfg)}
+
+
+def public_conf(cfg):
+    return {k: cfg.get(k, "") for k in FIELDS}
+
+
+# ------------------------------------------------------------------ status
+
+def iface_addrs():
+    """Parse `ip -br addr show IFACE` for the IPv4 address."""
+    rc, out = sh(["ip", "-br", "addr", "show", IFACE], 8)
+    if rc != 0:
+        return None, None
+    for tok in out.split():
+        if tok.count(".") == 3 and "/" in tok:
+            addr, prefix = tok.split("/")
+            return addr, int(prefix)
+    return None, None
+
+
+def default_gw():
+    rc, out = sh(["ip", "route", "show", "default", "dev", IFACE], 8)
+    for line in out.splitlines():
+        parts = line.split()
+        if "via" in parts:
+            return parts[parts.index("via") + 1]
+    return None
+
+
+_START = None
+
+
+def started_at():
+    global _START
+    if _START is None:
+        # ActiveEnterTimestampMonotonic is measured from boot, so subtracting it
+        # from time.time() yields the boot epoch, not the service start.
+        rc, out = sh(["systemctl", "show", "-p", "ActiveEnterTimestamp",
+                      "--value", "--timestamp=unix", SERVICE], 8)
+        try:
+            _START = float(out.strip().lstrip("@"))
+        except (ValueError, TypeError):
+            _START = time.time()
+    return _START
+
+
+_BAND = {"t": 0.0, "band": 0, "rat": "", "pct": -1}
+
+
+def serving_band():
+    """(band, rat), cached for 20 s: qmicli spawns a process and the GUI
+    polls status every 2 s."""
+    now = time.time()
+    if now - _BAND["t"] < 20:
+        return _BAND["band"], _BAND["rat"]
+    _BAND["t"] = now
+    lib = None
+    try:
+        lib = _bands_lib()
+        band, rat = lib.serving_band()
+        pct, _ = lib.signal_quality()
+    except (OSError, RuntimeError, ValueError, ImportError):
+        band, rat, pct = 0, "", -1
+    _BAND["band"], _BAND["rat"], _BAND["pct"] = band, rat, pct
+    return band, rat
+
+
+def status():
+    with LOCK:
+        en = enabled()
+        act = active()
+        ip, prefix = iface_addrs()
+        if not en and not act:
+            state = "off"
+        elif act and ip:
+            state = "up"
+        elif act:
+            state = "starting"
+        elif en:
+            state = "reconnecting"
+        else:
+            state = "off"
+        band, rat = serving_band() if act else (0, "")
+        st = {
+            "state": state,
+            "enabled": en,
+            "ip": ip,
+            "prefix": prefix,
+            "gw": default_gw() if ip else None,
+            "uptime": int(time.time() - started_at()) if act else 0,
+            "calls": 0,
+            "band": band,
+            "bandRat": rat,
+            # RSRP-derived 0..100, -1 when unknown. The extension prefers this
+            # over MM's SignalQuality, which reads 0% on 5G SA.
+            "signal": _BAND["pct"] if act else -1,
+            "error": "",
+        }
+        write_status(st)
+        return st
+
+
+def write_status(st):
+    try:
+        os.makedirs(RUN, exist_ok=True)
+        tmp = STATUS_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(st, f, ensure_ascii=False)
+        os.replace(tmp, STATUS_PATH)
+        try:
+            os.chmod(STATUS_PATH, 0o644)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
+# ----------------------------------------------------------------- commands
+
+def do_on():
+    set_enabled(True)
+    sh(["systemctl", "start", SERVICE], 60)
+    return status()
+
+
+def do_off():
+    set_enabled(False)
+    sh(["systemctl", "stop", SERVICE], 60)
+    return status()
+
+
+def do_reconnect():
+    set_enabled(True)
+    global _START
+    _START = None
+    sh(["systemctl", "restart", SERVICE], 60)
+    return status()
+
+
+def do_config():
+    return {"status": status(), "config": public_conf(read_conf())}
+
+
+def handle(cmd):
+    cmd = (cmd or "").strip()
+    if cmd == "on":
+        return do_on()
+    if cmd == "off":
+        return do_off()
+    if cmd == "reconnect":
+        return do_reconnect()
+    if cmd == "toggle":
+        return do_off() if active() else do_on()
+    if cmd == "config":
+        return do_config()
+    if cmd.startswith("set"):
+        try:
+            return apply_set(cmd[3:].strip())
+        except ValueError as e:
+            return {"status": status(), "config": public_conf(read_conf()),
+                    "error": str(e)}
+    return status()
+
+
+def fmt(st):
+    if not st.get("ip"):
+        return "state=%s enabled=%s" % (st["state"], st["enabled"])
+    return ("state=%(state)s enabled=%(enabled)s ip=%(ip)s/%(prefix)s gw=%(gw)s "
+            "uptime=%(uptime)ss calls=%(calls)s" % st)
+
+
+def serve():
+    os.makedirs(RUN, exist_ok=True)
+    if os.path.exists(SOCK_PATH):
+        os.unlink(SOCK_PATH)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(SOCK_PATH)
+    # lmi-modem-settings runs as the desktop user, so the socket has to be
+    # openable without root; it can only touch our own controls.
+    os.chmod(SOCK_PATH, 0o666)
+    srv.listen(8)
+
+    # Refresh status.json on a timer too: the GNOME extension polls that file
+    # and nothing else writes it between requests.
+    threading.Thread(target=_status_loop, daemon=True).start()
+
+    while True:
+        conn, _ = srv.accept()
+        try:
+            conn.settimeout(5)
+            buf = b""
+            while not buf.endswith(b"\n"):
+                d = conn.recv(4096)
+                if not d:
+                    break
+                buf += d
+            cmd = buf.decode(errors="replace").strip() or "status"
+            conn.sendall((json.dumps(handle(cmd)) + "\n").encode())
+        except Exception as e:  # noqa: BLE001
+            try:
+                conn.sendall(
+                    (json.dumps({"state": "error", "error": str(e)}) + "\n").encode())
+            except OSError:
+                pass
+        finally:
+            conn.close()
+
+
+def _status_loop():
+    while True:
+        try:
+            status()
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(5)
+
+
+def client(cmd):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(90)
+    s.connect(SOCK_PATH)
+    s.sendall((cmd + "\n").encode())
+    data = b""
+    while not data.endswith(b"\n"):
+        d = s.recv(4096)
+        if not d:
+            break
+        data += d
+    s.close()
+    return json.loads(data.decode())
+
+
+def main():
+    if len(sys.argv) < 2:
+        cmd = "status"
+    else:
+        cmd = " ".join(sys.argv[1:])
+
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    if cmd == "serve":
+        serve()
+        return 0
+
+    head = cmd.split()[0].lower()
+    if head not in ("status", "on", "off", "toggle", "reconnect", "config", "set"):
+        print("unknown command: %s" % head, file=sys.stderr)
+        return 2
+    cmd = head + cmd[len(head):]
+
+    # Prefer the daemon so concurrent callers serialise, but work standalone
+    # (the GUI may call this before the daemon is up).
+    if os.path.exists(SOCK_PATH):
+        try:
+            rsp = client(cmd)
+        except (OSError, ValueError):
+            rsp = handle(cmd)
+    else:
+        rsp = handle(cmd)
+
+    if head == "config":
+        print(json.dumps(rsp, ensure_ascii=False))
+        return 0
+    if head == "set":
+        if rsp.get("error"):
+            print("error: %s" % rsp["error"], file=sys.stderr)
+            return 1
+        print(json.dumps(rsp, ensure_ascii=False))
+        return 0
+
+    st = rsp
+    print(fmt(st) + ((" error=" + st["error"]) if st.get("error") else ""))
+    if cmd == "status":
+        return 0
+    want = "off" if cmd == "off" else "up"
+    return 0 if st.get("state") == want else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,7 @@
+{
+  "uuid": "mobile-data@enuma",
+  "name": "Mobile Data (SDX55M)",
+  "description": "Show the external SDX55M modem's signal strength and data state in the top bar.",
+  "shell-version": ["45", "46", "47"],
+  "version": 1
+}

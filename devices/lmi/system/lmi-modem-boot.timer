@@ -1,0 +1,12 @@
+[Unit]
+Description=Start lmi-modem-boot right after boot
+
+[Timer]
+# 开机 1 s 就触发：SBL 的 HELLO 窗口很窄（enuma 上 8 s 就晚了），
+# 而且越早把 EFS responder 挂上越好。AccuracySec=1us 关掉 systemd 的合并。
+OnBootSec=1s
+AccuracySec=1us
+Unit=lmi-modem-boot.service
+
+[Install]
+WantedBy=timers.target

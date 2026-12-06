@@ -1,0 +1,11 @@
+# 统一换行，避免 Windows 上 checkout 出 CRLF 再把补丁弄脏。
+* text=auto eol=lf
+
+*.patch text eol=lf
+*.sh    text eol=lf
+*.py    text eol=lf
+*.md    text eol=lf
+
+# 逐轮实验记录是文档，不要算进语言统计。
+docs/history/** linguist-documentation
+docs/**          linguist-documentation

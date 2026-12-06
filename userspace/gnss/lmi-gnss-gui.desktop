@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=GNSS 监视
+Name[en]=GNSS Monitor
+Comment=卫星天空图、信噪比与定位参数
+Comment[en]=Sky plot, C/N0 and position from the external SDX55M
+Exec=/usr/local/lib/lmi-modem/gnss-gui.py
+Icon=applications-science
+Terminal=false
+Categories=Utility;Science;
+Keywords=gnss;gps;定位;卫星;
